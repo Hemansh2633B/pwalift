@@ -1,0 +1,154 @@
+# Pawlift — Bug & Security Tracking Log
+
+**This log is the single, permanent record of known bugs, security findings, loopholes and accepted risks.** It starts at Phase 1.1 (2026-12-28) and is maintained from now on.
+
+---
+
+## 1. Protocol (how this log works)
+
+- **Entries are never deleted.** They are added, updated in status, and kept as history. Superseded entries are marked `superseded by <ID>`.
+- Every entry carries: **ID, date opened, severity, area, description, impact, status, and either the fix reference (commit/PR) or the accepted-risk rationale.**
+- **Security policy — no compromise:** a security finding can only be closed in one of two ways: (a) a verified fix with a regression test or audit-evidence update, or (b) an explicit `accepted-risk` with a written rationale and, where possible, a mitigation deadline. Silence, scope-reduction, or "won't fix" without rationale are not valid closures.
+- Severity scheme:
+
+| Severity | Meaning |
+| --- | --- |
+| `critical` | Exploitable or integrity-breaking now (code execution, tampered artifacts executing, data destruction) |
+| `high` | Real weakness or user-facing breakage; no known exploit chain in current deployment |
+| `medium` | Correctness/robustness/hardening gap with bounded impact |
+| `low` | Cosmetic, ergonomic, or efficiency issue; tracked to keep the zero-dead-ends standard |
+
+- Status vocabulary: `open` → `in-progress` → `fixed` / `accepted-risk` / `deferred` (with target phase).
+- IDs: `SEC-###` security, `BUG-###` functional, `A11Y-###` accessibility, `UI-###` interface, `RISK-###` accepted risk/loophole, `BACKLOG-###` planned hardening.
+- **Regression rule:** every `fixed` entry must have a test or a repeatable verification step guarding it. If a bug cannot be covered by a test (e.g. canvas rendering in jsdom), the manual verification steps are written down in the entry.
+
+## 2. Verification tooling used by this audit (repeatable checklist)
+
+1. `npm audit` (full dependency tree, fail on any critical/high).
+2. Grep sweep: `dangerouslySetInnerHTML`, `innerHTML =`, `eval(`, `new Function`, `document.write`, `javascript:` URLs, `window.open`, `postMessage`, WebSocket, secrets patterns (`api key|secret|password|token =`).
+3. `target="_blank"` link audit (must carry `rel="noreferrer"`).
+4. Dead/unreachable-code sweep (unused exports, dead Tailwind classes).
+5. Integrity-review of ML pipeline: manifest schema validation → artifact hash verification → honest labelling.
+6. Persistence review: schema validation on load, corrupt-data recovery, quota behaviour, prune safety.
+7. `npm run typecheck` (strict), `npm test`, `npm run build` as gates.
+
+## 3. Log
+
+### Security
+
+#### SEC-001 — Dev toolchain carried 10 npm-audit vulnerabilities (3 critical)
+- **Opened:** 2026-12-28 · **Severity:** critical (dev-only scope) · **Area:** dependencies
+- **Description:** `npm audit` reported 10 vulnerabilities: critical in `tinypool` (prototype-pollution → RCE gadget, via vitest ≤ 2.1.1), `vitest` ≤ 4.1.10 and `vite` ≤ 6.4.5; high in `jsdom`/`parse5` and `react-router` 6.x; moderate in `esbuild`, `@vitest/mocker`, `react-router-dom`, `vite-node`. All were build/dev-time dependencies — none ship in the production bundle — but the project standard is no known vulnerabilities at all.
+- **Impact:** potential toolchain RCE in developer/CI context; no end-user exposure.
+- **Resolution:** upgraded `vite` 5.4.21 → 8.x, `vitest` 2.1.9 → 5.x, `jsdom` 25 → 31, `react-router-dom` 6.28.1 → 7.18.8; config migrated to `defineConfig` from `vitest/config`. **`npm audit` now reports 0 vulnerabilities.** All 69 tests and the production build pass after upgrade.
+- **Status:** fixed (2026-12-28). **Guard:** `npm audit` must be run each phase; gate re-run in CI/PR checklist.
+
+#### SEC-002 — ONNX model artifact integrity was displayed but never verified
+- **Opened:** 2026-12-28 · **Severity:** high · **Area:** ML supply chain / on-device inference
+- **Description:** the manifest's `sha256` was shown in the UI and on `/about`, but `OnnxModelScorer.ensureSession()` passed the file URL straight to `InferenceSession.create` — a swapped or corrupted artifact would have executed without any integrity check.
+- **Impact:** in a compromised/CDN-misconfigured deployment, tampered model weights could run on-device; results would silently be untrustworthy.
+- **Resolution:** added `verifyModelArtifact()` — the artifact is fetched once, hashed with WebCrypto SHA-256, compared case-insensitively against the manifest, and only the **exact verified bytes** are handed to `InferenceSession.create` (no second fetch → no TOCTOU window). If WebCrypto is unavailable or the hash mismatches, the model is **not loaded** and the demo scorer is used with the failure surfaced. Unit-tested: matching digest accepted (case-insensitive), mismatched refused with explicit "NOT loaded" reason, missing-WebCrypto refuses rather than skips.
+- **Status:** fixed (2026-12-28). **Guard:** `src/services/scoring/artifact.test.ts`.
+
+#### SEC-003 — Model manifest authenticity (signing) is out of scope
+- **Opened:** 2026-12-28 · **Severity:** accepted-risk (documented loophole) · **Area:** ML supply chain
+- **Rationale:** runtime now *verifies integrity* (SEC-002), but *authenticity* — proving who produced the manifest/artifact — requires a distribution and signing story (Phase 2+, e.g. signed manifests or SRI-pinned releases). Today both files are same-origin static assets, so the trust anchor is the deployment itself.
+- **Mitigation path:** BACKLOG-002.
+
+#### SEC-004 — No Content-Security-Policy yet
+- **Opened:** 2026-12-28 · **Severity:** medium (hardening gap) · **Area:** headers
+- **Description:** no CSP is shipped. A CSP would blunt the impact of any future injection bug. Vite's dev server (HMR inline scripts) makes a dev-parity CSP non-trivial; onnxruntime-web also requires `wasm-unsafe-eval`.
+- **Plan:** add a production CSP (headers/meta) in Phase 2, allowing `'self'`, `wasm-unsafe-eval` for the ORT chunk, no `unsafe-inline` for scripts in the production build; add SRI for pinned static assets.
+- **Status:** deferred → BACKLOG-001 (tracked, not silently dropped).
+
+#### SEC-005 — Pattern audit clean (baseline record)
+- **Opened:** 2026-12-28 · **Severity:** informational · **Area:** codebase
+- Result of the checklist sweep at Phase 1.1: no `dangerouslySetInnerHTML`/`innerHTML=`/`eval`/`new Function`/`document.write`; no `javascript:` URLs, `window.open`, `postMessage` or raw sockets; no secrets in source; both `target="_blank"` links carry `rel="noreferrer"`; all URL-derived values are React-escaped text or used only as opaque lookup keys; upload validation enforces type + 8 MB before decode; all image decoding is local `<img>`/canvas (SVG-in-`<img>` cannot execute script; tainted-canvas encode failures are handled with visible errors).
+- **Status:** recorded as the audit baseline for future diffs.
+
+### Functional bugs
+
+#### BUG-001 — Quota pruning could dead-end ledger card links
+- **Opened:** 2026-12-28 · **Severity:** medium · **Area:** persistence
+- **Description:** when localStorage hit quota, the retry dropped the *oldest half* of share cards regardless of references. Ledger entries link to cards (`card PWL-XXXX`); a pruned card turned that link into the "Share card not found" screen — a dead end violating the no-dead-buttons standard.
+- **Resolution:** pruning is now reference-aware (`selectCardsToKeep`): cards referenced by ledger entries are always kept; only unreferenced cards are dropped newest-first, and a visible warning states that older unreferenced cards were removed while ledger-linked cards were preserved. Unit-tested (referenced-oldest kept, referenced-set larger than target kept, no-reference truncation order).
+- **Status:** fixed (2026-12-28). **Guard:** `src/services/storage.test.ts`.
+
+#### BUG-002 — `reset()` kept a stale init warning
+- **Opened:** 2026-12-28 · **Severity:** low · **Area:** state
+- **Description:** after corrupt-storage recovery the warning stayed visible even though a reset had restored clean seed data — a stale, misleading signal.
+- **Resolution:** `reset()` clears `persistenceWarning`. Regression-tested.
+- **Status:** fixed (2026-12-28). **Guard:** dataService test "clears the init warning after a reset".
+
+#### BUG-003 — Modal close icon used a non-existent Tailwind class
+- **Opened:** 2026-12-28 · **Severity:** low · **Area:** UI
+- **Description:** `h-4.5 w-4.5` is not in Tailwind's spacing scale, so the class silently generated nothing and the lucide icon fell back to its 24px attribute size — inconsistent with other 16px controls.
+- **Resolution:** changed to `h-4 w-4`. Sweep for other invalid classes came back clean.
+- **Status:** fixed (2026-12-28).
+
+#### BUG-004 — Pending-entry sweep persists/notify loops per entry
+- **Opened:** 2026-12-28 · **Severity:** low · **Area:** efficiency (correctness unaffected)
+- **Description:** `sweepStalePending()` calls `resolveEntry()` per stale entry, each persisting and notifying subscribers individually. With many stale entries this causes redundant writes/re-renders; results remain correct.
+- **Status:** open (batch the sweep into one persist/notify). Target: Phase 2 cleanup.
+
+#### BUG-005 — `@vitejs/plugin-react` emits a build-time deprecation notice on vite 8
+- **Opened:** 2026-12-28 · **Severity:** low · **Area:** dev toolchain
+- **Description:** vite 8 (rolldown-based) logs "esbuild option is deprecated… consider `@vitejs/plugin-react-oxc`". The oxc plugin's published peer range does not yet accept vite 8.4.6, so the swap fails dependency resolution. The notice appears in terminal output only — there is no browser console error and no functional impact.
+- **Status:** open, deferred until the oxc plugin's peer range supports vite 8.4.x.
+
+### Accessibility
+
+#### A11Y-001 — Mobile navigation panel had no focus containment
+- **Opened:** 2026-12-28 · **Severity:** medium · **Area:** a11y
+- **Description:** the mobile nav moved focus into the panel on open and restored it on Escape, but Tab/Shift+Tab could escape the panel into background content while it was open.
+- **Resolution:** Tab now cycles within the open panel (first↔last), Escape and route changes restore focus to the trigger — matching the Modal's behaviour.
+- **Status:** fixed (2026-12-28).
+
+#### A11Y-002 — Canvas-rendered share card is image-only
+- **Opened:** 2026-12-28 · **Severity:** low · **Area:** a11y
+- **Description:** the downloadable PNG card carries text as pixels; screen readers get the `alt` text only. The on-page experience provides the same information as accessible HTML, so the gap is limited to the exported artifact.
+- **Status:** open, accepted for Phase 1 (artifact is a share image by design). Revisit if cards gain non-decorative info not present on the page.
+
+### Accepted risks / loopholes (documented, not fixable client-side)
+
+#### RISK-001 — Demo ledger is client-trust data
+- **Opened:** 2026-12-28 · **Area:** data integrity
+- A user can edit `localStorage` (`pwalift.demo.state.v1`) to inflate simulated totals or alter seeded rankings. **Bounded impact:** only their own device and only simulated (labelled) values; no payment, transfer or real-world claim exists anywhere in Phase 1. Load-time schema validation limits accidental corruption but not deliberate tampering — by design.
+- **Mitigation path:** the `DemoDataService` interface is the swap point for a server-authoritative ledger (Phase 2), where integrity enforcement belongs. Not a client-side fix; explicitly not pretended otherwise.
+
+#### RISK-002 — Share links are device-local
+- **Opened:** 2026-12-28 · **Area:** product behaviour
+- Cards live only in the creating browser's local store; `pwalift.app/share/PWL-XXXX` opened on another device shows the honest "not found" state. This is a consequence of the on-device privacy guarantee, not a bug. The not-found screen explains it and offers working paths.
+- **Mitigation path (optional, Phase 2+):** server-side card storage *without* the photo (text + score metadata only) if shareability becomes a requirement; would keep the photo itself on-device.
+
+#### RISK-003 — No rate limiting on demo actions
+- **Opened:** 2026-12-28 · **Area:** abuse prevention
+- Nothing stops a visitor from clicking "simulate boost" fifty times; the ledger would record fifty simulated entries. In a simulation this is harmless and even useful for demos; the sponsor budget already demonstrates bounded-resource rejection. Real enforcement (per-session/IP/entity limits) belongs to the backend boundary.
+- **Mitigation path:** Phase 2 service implementation adds server-side limits; abuse-prevention notes on `/about` updated then.
+
+#### RISK-004 — "Reset demonstration data" is available to any visitor
+- **Opened:** 2026-12-28 · **Area:** product behaviour
+- Intentional for a demo (recover from confusing state, judges can start clean). Only affects local data on the visitor's own device. If a persistent multi-user demo deployment ever exists, reset moves behind a confirmation surface with role gating.
+- **Status:** accepted-risk (demo-scoped).
+
+## 4. Hardening backlog (planned, tracked)
+
+| ID | Item | Target |
+| --- | --- | --- |
+| BACKLOG-001 | Production CSP (no `unsafe-inline`, `wasm-unsafe-eval` for ORT) + SRI for pinned assets; dev-config parity documented | Phase 2 |
+| BACKLOG-002 | Signed model manifests / pinned release artifacts once a distribution story exists | Phase 2+ |
+| BACKLOG-003 | Server-side rate limits, audit trail, and authoritative ledger at the `DemoDataService` boundary | Phase 2 |
+| BACKLOG-004 | Dependency audit automation (CI job failing on new critical/high) | Phase 2 |
+| BACKLOG-005 | Browser E2E (Playwright) covering canvas scoring + card render + full ledger flow | Phase 2 |
+
+## 5. Verification log
+
+| Date | Checks | Result |
+| --- | --- | --- |
+| 2026-12-28 | `npm audit` | **0 vulnerabilities** (after SEC-001 upgrades) |
+| 2026-12-28 | Pattern sweep (checklist §2 items 2–4) | Clean; BUG-003 and A11Y-001 found and fixed |
+| 2026-12-28 | `npm run typecheck` (strict) | Clean |
+| 2026-12-28 | `npm test` | 69 tests / 15 files passing (incl. new artifact-integrity and pruning tests) |
+| 2026-12-28 | `npm run build` (vite 8) | Clean production build |
+
+*Next review: at the start of Phase 2, and after any dependency change.*
