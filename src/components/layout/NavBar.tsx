@@ -36,17 +36,38 @@ export function NavBar() {
     setMenuOpen(false)
   }, [location.pathname])
 
+  // Focus management: move focus into the open panel, keep Tab cycling inside
+  // it while open, restore focus to the trigger on close.
   useEffect(() => {
     if (!menuOpen) return
+    const panel = panelRef.current
+    const focusables = () =>
+      Array.from(
+        panel?.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ) ?? [],
+      )
+    focusables()[0]?.focus()
+
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setMenuOpen(false)
         menuButtonRef.current?.focus()
+        return
+      }
+      if (e.key !== 'Tab') return
+      const list = focusables()
+      if (list.length === 0) return
+      const activeIdx = list.indexOf(document.activeElement as HTMLElement)
+      if (e.shiftKey && activeIdx <= 0) {
+        e.preventDefault()
+        list[list.length - 1].focus()
+      } else if (!e.shiftKey && activeIdx === list.length - 1) {
+        e.preventDefault()
+        list[0].focus()
       }
     }
     document.addEventListener('keydown', onKey)
-    const firstLink = panelRef.current?.querySelector('a')
-    firstLink?.focus()
     return () => document.removeEventListener('keydown', onKey)
   }, [menuOpen])
 

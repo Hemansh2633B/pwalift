@@ -107,7 +107,7 @@ export function Modal({
                 aria-label={closeLabel}
                 className="rounded-sm p-1.5 text-ink-faint transition-colors hover:bg-cream-deep hover:text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
               >
-                <X className="h-4.5 w-4.5" aria-hidden />
+                <X className="h-4 w-4" aria-hidden />
               </button>
             </div>
             <div className="px-5 py-4">{children}</div>

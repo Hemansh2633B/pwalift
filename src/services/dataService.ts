@@ -122,6 +122,7 @@ export class LocalDemoDataService implements DemoDataService {
     for (const t of this.pendingTimers.values()) clearTimeout(t)
     this.pendingTimers.clear()
     this.state = createSeedState(this.now())
+    this.persistenceWarning = null
     clearDemoState()
     this.persist()
     this.notify()
@@ -141,10 +142,17 @@ export class LocalDemoDataService implements DemoDataService {
   }
 
   private persist(): void {
-    const result = saveDemoState(this.state)
+    // Cards referenced by ledger entries must never be pruned (dead links).
+    const referencedCardIds = new Set(
+      this.state.ledger.map((e) => e.shareCardId).filter((id): id is string => id !== null),
+    )
+    const result = saveDemoState(this.state, globalThis.localStorage, referencedCardIds)
     if (!result.ok) {
       this.persistenceWarning =
         'Local storage is unavailable or full — demonstration changes will not survive a refresh.'
+    } else if (result.prunedCards) {
+      this.persistenceWarning =
+        'Local storage filled up, so older unreferenced share cards were removed from this device. Ledger entries and their linked cards were preserved.'
     }
   }
 

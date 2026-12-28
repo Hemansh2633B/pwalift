@@ -161,6 +161,15 @@ describe('LocalDemoDataService', () => {
       expect(report.warning).toMatch(/reset to seed data/i)
       expect(service.getState().ledger).toHaveLength(0)
     })
+
+    it('clears the init warning after a reset', () => {
+      globalThis.localStorage.setItem('pwalift.demo.state.v1', '{not-json')
+      const service = new LocalDemoDataService()
+      service.init()
+      expect(service.getInitWarning()).not.toBeNull()
+      service.reset()
+      expect(service.getInitWarning()).toBeNull()
+    })
   })
 
   describe('featured animal and filters', () => {

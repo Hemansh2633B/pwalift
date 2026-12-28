@@ -14,14 +14,54 @@ import type {
 } from '@/services/scoring/types'
 
 /**
+ * Verifies that a model artifact's bytes hash to the manifest's declared
+ * SHA-256. Refusing to load on mismatch prevents a swapped or tampered model
+ * file from being executed on-device. Pure and testable.
+ */
+export async function verifyModelArtifact(
+  bytes: Uint8Array,
+  expectedSha256: string,
+  subtle: SubtleCrypto | null | undefined = globalThis.crypto?.subtle,
+): Promise<{ ok: boolean; actualSha256: string | null; reason: string | null }> {
+  if (!subtle) {
+    return {
+      ok: false,
+      actualSha256: null,
+      reason: 'WebCrypto SHA-256 is unavailable in this browser; the model artifact cannot be verified, so it will not be loaded.',
+    }
+  }
+  try {
+    const digest = await subtle.digest('SHA-256', bytes as BufferSource)
+    const hex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('')
+    if (hex.toLowerCase() !== expectedSha256.toLowerCase()) {
+      return {
+        ok: false,
+        actualSha256: hex,
+        reason: `Model artifact failed integrity verification: computed SHA-256 ${hex.slice(0, 16)}… does not match the manifest (${expectedSha256.slice(0, 16)}…). The model was NOT loaded.`,
+      }
+    }
+    return { ok: true, actualSha256: hex, reason: null }
+  } catch {
+    return {
+      ok: false,
+      actualSha256: null,
+      reason: 'The model artifact could not be hashed; the model was NOT loaded.',
+    }
+  }
+}
+
+/**
  * ONNX-backed scorer for the trained Pawlift model.
  *
  * Activation contract (docs/WEB_ARCHITECTURE.md):
  * - `resolveScoringService()` fetches `/models/manifest.json`.
  * - When a valid manifest exists, this scorer lazily imports `onnxruntime-web`
  *   (code-split, so nothing is downloaded in deployments without the model),
+ *   verifies the artifact's SHA-256 against the manifest BEFORE executing it,
  *   runs the session fully on-device, and reports metadata straight from the
- *   manifest — including the declared SHA-256. Values are never invented here.
+ *   manifest. Values are never invented here.
  *
  * The Pawpularity model is an ENGAGEMENT proxy. This scorer presents its output
  * as a photo-fundability estimate and the UI keeps the engagement-proxy caveat
@@ -53,7 +93,16 @@ export class OnnxModelScorer implements FundabilityScorer {
     if (this.session) return this.session
     const ort = await import('onnxruntime-web')
     ort.env.wasm.numThreads = 1
-    this.session = await ort.InferenceSession.create(this.manifest.file, {
+    // Integrity gate: fetch the artifact once, verify its SHA-256 against the
+    // manifest, and only then execute the exact bytes that were verified.
+    const res = await fetch(this.manifest.file, { cache: 'no-store' })
+    if (!res.ok) throw new Error(`Model artifact could not be fetched (HTTP ${res.status}); the model was NOT loaded.`)
+    const bytes = new Uint8Array(await res.arrayBuffer())
+    const verification = await verifyModelArtifact(bytes, this.manifest.sha256)
+    if (!verification.ok) {
+      throw new Error(verification.reason ?? 'Model artifact failed integrity verification; the model was NOT loaded.')
+    }
+    this.session = await ort.InferenceSession.create(bytes, {
       executionProviders: ['wasm'],
       graphOptimizationLevel: 'all',
     })

@@ -68,6 +68,15 @@ Details: [`docs/WEB_ARCHITECTURE.md`](docs/WEB_ARCHITECTURE.md) · Product tour:
 - Impact statistics are computed only from ledger actions performed in the app. Fresh install ⇒ honest empty state.
 - The repository contains no scraped PetFinder.my data; portraits are AI-generated for fictional animals.
 
+## Security & bug tracking
+
+Security is treated as non-negotiable:
+
+- **Model artifacts are hash-verified before execution** — the ONNX file is fetched once, its SHA-256 is computed with WebCrypto and compared against the manifest; a mismatch refuses to load (`src/services/scoring/artifact.test.ts`).
+- **`npm audit` is clean (0 vulnerabilities)** — toolchain upgraded to vite 8 / vitest 5 / jsdom 31 / react-router 7 at Phase 1.1.
+- No `eval`-family APIs, no `dangerouslySetInnerHTML`, no secrets in source, `rel="noreferrer"` on all external links, schema-validated persistence with corrupt-data recovery.
+- All known bugs, loopholes and accepted risks — and the protocol for filing new ones — live in **[`docs/BUG_LOG.md`](docs/BUG_LOG.md)**, which is maintained from Phase 1.1 onward. Entries there are never deleted; security findings are only closed by a verified fix or a written accepted-risk rationale.
+
 ## Repository
 
 https://github.com/Hemansh2633B/pwalift

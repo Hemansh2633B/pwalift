@@ -42,21 +42,44 @@ export function loadDemoState(storage: Storage = globalThis.localStorage): Persi
   }
 }
 
-export function saveDemoState(state: DemoState, storage: Storage = globalThis.localStorage): { ok: boolean } {
+/**
+ * Chooses which share cards survive storage pruning:
+ * cards referenced by ledger entries are always kept (a ledger link must never
+ * dead-end); remaining slots go to the newest unreferenced cards.
+ * Pure and testable.
+ */
+export function selectCardsToKeep(
+  cards: DemoState['cards'],
+  referencedIds: ReadonlySet<string>,
+  targetCount: number,
+): DemoState['cards'] {
+  const referenced = cards.filter((c) => referencedIds.has(c.id))
+  const unreferenced = cards.filter((c) => !referencedIds.has(c.id))
+  const remaining = Math.max(0, targetCount - referenced.length)
+  return [...referenced, ...unreferenced.slice(0, remaining)]
+}
+
+export function saveDemoState(
+  state: DemoState,
+  storage: Storage = globalThis.localStorage,
+  referencedCardIds: ReadonlySet<string> = new Set(),
+): { ok: boolean; prunedCards: boolean } {
   try {
     storage.setItem(STORAGE_KEY, JSON.stringify(state))
-    return { ok: true }
+    return { ok: true, prunedCards: false }
   } catch {
-    // Quota exceeded or storage disabled. Drop the oldest card images and retry once.
+    // Quota exceeded or storage disabled. Prune card images — newest first,
+    // except cards the ledger still references — and retry once.
     try {
+      const targetCount = Math.max(1, Math.floor(state.cards.length / 2))
       const pruned: DemoState = {
         ...state,
-        cards: state.cards.slice(0, Math.max(1, Math.floor(state.cards.length / 2))),
+        cards: selectCardsToKeep(state.cards, referencedCardIds, targetCount),
       }
       storage.setItem(STORAGE_KEY, JSON.stringify(pruned))
-      return { ok: true }
+      return { ok: true, prunedCards: pruned.cards.length < state.cards.length }
     } catch {
-      return { ok: false }
+      return { ok: false, prunedCards: false }
     }
   }
 }

@@ -97,7 +97,10 @@ AI-generated editorial portraits for the six fictional animals + hero + one deli
 
 ## Known limitations
 
+The authoritative, continuously maintained list of bugs, loopholes and accepted risks is **[`docs/BUG_LOG.md`](docs/BUG_LOG.md)** — entries there supersede any summary here. Highlights at Phase 1.1:
+
 1. Canvas-dependent rendering is exercised in real browsers, not jsdom (tests stub canvas).
-2. `localStorage` grows with card images; pruning halves cards on quota errors but multi-device sync obviously doesn't exist.
-3. The demo-processor "delay" is cosmetic; there is no queue.
-4. React Router future-flag warnings appear in dev logs (harmless; v7 migration flags not enabled in Phase 1).
+2. The demo ledger is client-trust data (RISK-001): tampering only affects the tinkerer's own simulated values; the server-authoritative ledger lands in Phase 2 at the same `DemoDataService` boundary.
+3. Share links resolve only on the creating device (RISK-002) — a consequence of the on-device privacy guarantee.
+4. Model artifact integrity is enforced at load time (SEC-002); authenticity/signing awaits a distribution story (SEC-003 / BACKLOG-002).
+5. No CSP yet (SEC-004 / BACKLOG-001); pending-entry sweep is inefficient (BUG-004).
