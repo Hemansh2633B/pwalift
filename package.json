@@ -2,22 +2,28 @@
   "name": "pwalift",
   "private": true,
   "version": "0.1.0",
-  "description": "Pawlift — ML-powered photo-fundability insights and transparent simulated fundraising for animal shelters (competition prototype).",
+  "description": "Pawlift \u2014 ML-powered photo-fundability insights and transparent simulated fundraising for animal shelters (competition prototype).",
   "type": "module",
   "engines": {
     "node": ">=18"
   },
   "scripts": {
     "dev": "vite",
-    "build": "npm run typecheck && vite build",
+    "build": "npm run typecheck && vite build && npm run build:server",
     "preview": "vite preview",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "server": "tsx server/index.ts",
+    "server:dev": "tsx watch server/index.ts",
+    "build:server": "esbuild server/index.ts --bundle --platform=node --format=cjs --outfile=dist-server/index.cjs --log-level=warning",
+    "start": "node dist-server/index.cjs"
   },
   "dependencies": {
     "@fontsource-variable/fraunces": "^5.1.1",
     "@fontsource-variable/inter": "^5.1.1",
+    "@types/express": "^4.17.21",
+    "express": "^4.21.2",
     "framer-motion": "^11.15.0",
     "lucide-react": "^0.469.0",
     "onnxruntime-web": "^1.20.1",
@@ -33,11 +39,14 @@
     "@types/node": "^22.10.2",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
-    "@vitejs/plugin-react": "^4.3.4",
+    "@types/supertest": "^6.0.2",
+    "@vitejs/plugin-react": "^6.4.0",
     "autoprefixer": "^10.4.20",
     "jsdom": "^31.3.0",
     "postcss": "^8.4.49",
+    "supertest": "^7.0.0",
     "tailwindcss": "^3.4.17",
+    "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "vite": "^8.4.6",
     "vitest": "^5.1.2"

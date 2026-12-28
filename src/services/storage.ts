@@ -4,7 +4,7 @@ import type { DemoState } from '@/types/domain'
 /**
  * Thin, testable persistence boundary over localStorage.
  * A future backend implementation can replace this module without touching
- * the data service (see docs/WEB_ARCHITECTURE.md).
+ * the data service (see docs/ARCHITECTURE.md).
  */
 
 export interface PersistenceResult {

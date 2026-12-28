@@ -1,6 +1,7 @@
 import { MAX_STORED_CARDS, PENDING_TTL_MS, SPONSOR_SHARE_USD } from '@/config/appConfig'
 import { newEntityId, newShareCardId } from '@/lib/id'
 import { clearDemoState, loadDemoState, saveDemoState } from '@/services/storage'
+import { computeStats, filterLedgerEntries } from '@/services/stats'
 import { rankAnimals, rankShelters, topRankedShelter } from '@/services/ranking'
 import { createSeedState } from '@/data/seed'
 import type {
@@ -16,25 +17,27 @@ import type {
  * The single data service interface for the demonstration data store.
  * React components never touch localStorage or business logic directly —
  * they depend on this interface, so a backend implementation can replace
- * `LocalDemoDataService` without UI changes (docs/WEB_ARCHITECTURE.md).
+ * `LocalDemoDataService` without UI changes (docs/ARCHITECTURE.md).
  *
  * All money events in this service are SIMULATED. Nothing here represents,
  * moves, or receives real funds.
  */
 export interface DemoDataService {
-  init(): InitReport
+  init(): InitReport | Promise<InitReport>
   getInitWarning(): string | null
-  reset(): void
+  /** Wipes simulated data (local store or backend demo reset). */
+  reset(): void | Promise<void>
   getState(): DemoState
   subscribe(listener: () => void): () => void
 
-  setFeaturedAnimal(animalId: string): void
+  setFeaturedAnimal(animalId: string): void | Promise<void>
   getShelterRanking(): RankedShelter[]
   getAnimalRanking(): RankedAnimal[]
 
-  createOwnerBoost(input: OwnerBoostInput): OwnerBoostResult
-  createSponsorShare(input: SponsorShareInput): SponsorShareResult
-  resolveEntry(entryId: string): void
+  /** Async so a backend implementation can enforce invariants server-side. */
+  createOwnerBoost(input: OwnerBoostInput): Promise<OwnerBoostResult>
+  createSponsorShare(input: SponsorShareInput): Promise<SponsorShareResult>
+  resolveEntry(entryId: string): void | Promise<void>
   /** Marks a card as sponsor-backed once a sponsor share has been simulated for it. */
   attachSponsorToCard(shareId: string, sponsorId: string): void
 
@@ -118,7 +121,7 @@ export class LocalDemoDataService implements DemoDataService {
     return this.persistenceWarning
   }
 
-  reset(): void {
+  async reset(): Promise<void> {
     for (const t of this.pendingTimers.values()) clearTimeout(t)
     this.pendingTimers.clear()
     this.state = createSeedState(this.now())
@@ -158,7 +161,7 @@ export class LocalDemoDataService implements DemoDataService {
 
   // ---------------------------------------------------------------- featured
 
-  setFeaturedAnimal(animalId: string): void {
+  async setFeaturedAnimal(animalId: string): Promise<void> {
     const animal = this.state.animals.find((a) => a.id === animalId)
     if (!animal) throw new Error(`Unknown animal: ${animalId}`)
     // Exactly one featured animal at a time.
@@ -195,7 +198,7 @@ export class LocalDemoDataService implements DemoDataService {
     return { destination: { kind: 'shelter', shelterId }, ranked }
   }
 
-  createOwnerBoost(input: OwnerBoostInput): OwnerBoostResult {
+  async createOwnerBoost(input: OwnerBoostInput): Promise<OwnerBoostResult> {
     if (!Number.isFinite(input.amountUsd) || input.amountUsd <= 0) {
       return { kind: 'invalid', reason: 'Boost amount must be a positive number.' }
     }
@@ -219,7 +222,7 @@ export class LocalDemoDataService implements DemoDataService {
     return { kind: 'created', entry, rankedShelter: ranked }
   }
 
-  createSponsorShare(input: SponsorShareInput): SponsorShareResult {
+  async createSponsorShare(input: SponsorShareInput): Promise<SponsorShareResult> {
     const { destination, ranked } = this.resolveDestination(input.shelterId)
     const sponsor = this.state.sponsor
     if (sponsor.budgetRemainingUsd < SPONSOR_SHARE_USD) {
@@ -263,7 +266,7 @@ export class LocalDemoDataService implements DemoDataService {
   }
 
   /** Moves a pending entry to 'simulated' (demo processor completion). */
-  resolveEntry(entryId: string): void {
+  async resolveEntry(entryId: string): Promise<void> {
     const entry = this.state.ledger.find((e) => e.id === entryId)
     if (!entry || entry.status !== 'pending') return
     const nowIso = new Date(this.now()).toISOString()
@@ -308,49 +311,11 @@ export class LocalDemoDataService implements DemoDataService {
   }
 
   filterLedger(filter: LedgerFilter): LedgerEntry[] {
-    const entries = [...this.state.ledger].sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-    )
-    switch (filter) {
-      case 'all':
-        return entries
-      case 'owner-boost':
-        return entries.filter((e) => e.type === 'owner-boost')
-      case 'sponsor-share':
-        return entries.filter((e) => e.type === 'sponsor-share')
-      case 'rejected':
-        return entries.filter((e) => e.status === 'rejected')
-    }
+    return filterLedgerEntries(this.state.ledger, filter)
   }
 
   getStats(): DemoStats {
-    let totalSimulatedUsd = 0
-    let completedActions = 0
-    let pendingActions = 0
-    let rejectedActions = 0
-    const animals = new Set<string>()
-    const shelters = new Set<string>()
-    let lastEventAt: string | null = null
-    for (const entry of this.state.ledger) {
-      if (!lastEventAt || entry.createdAt > lastEventAt) lastEventAt = entry.createdAt
-      if (entry.status === 'pending') pendingActions += 1
-      if (entry.status === 'rejected') rejectedActions += 1
-      if (entry.status === 'simulated') {
-        completedActions += 1
-        totalSimulatedUsd += entry.amountUsd
-        if (entry.animalId) animals.add(entry.animalId)
-        if (entry.destination.kind === 'shelter') shelters.add(entry.destination.shelterId)
-      }
-    }
-    return {
-      totalSimulatedUsd,
-      completedActions,
-      pendingActions,
-      rejectedActions,
-      animalsSupported: animals.size,
-      sheltersSupported: shelters.size,
-      lastEventAt,
-    }
+    return computeStats(this.state.ledger)
   }
 
   // -------------------------------------------------------------- share cards

@@ -93,8 +93,15 @@
 
 #### BUG-005 — `@vitejs/plugin-react` emits a build-time deprecation notice on vite 8
 - **Opened:** 2026-12-28 · **Severity:** low · **Area:** dev toolchain
-- **Description:** vite 8 (rolldown-based) logs "esbuild option is deprecated… consider `@vitejs/plugin-react-oxc`". The oxc plugin's published peer range does not yet accept vite 8.4.6, so the swap fails dependency resolution. The notice appears in terminal output only — there is no browser console error and no functional impact.
-- **Status:** open, deferred until the oxc plugin's peer range supports vite 8.4.x.
+- **Description:** vite 8 (rolldown-based) initially logged "esbuild option is deprecated… consider `@vitejs/plugin-react-oxc`"; the oxc plugin's peer range did not accept vite 8.4.
+- **Resolution:** the React plugin ecosystem moved — upgraded to `@vitejs/plugin-react@^6.4.0` (the vite-8 line). Deprecation notice gone; build, tests and dev server clean.
+- **Status:** fixed (2026-12-28, Phase 2.1).
+
+#### BUG-006 — Refused boosts were silently ignored on the ledger screen
+- **Opened:** 2026-12-28 · **Severity:** medium · **Area:** UI / no-silent-failures standard
+- **Description:** `LedgerPage.createFirstEntry()` handled only the `created` result of `createOwnerBoost`. Once server-side rate limits and validation existed (Phase 2.1), a refused action would have vanished without feedback — a hidden failure violating the engineering standard.
+- **Resolution:** refused results now surface an explicit error toast with the reason.
+- **Status:** fixed (2026-12-28). **Guard:** "rapid-fire boosts" step in the judge checklist (`docs/TESTING.md`); rate-limit path covered by `server/api.test.ts`.
 
 ### Accessibility
 
@@ -111,35 +118,36 @@
 
 ### Accepted risks / loopholes (documented, not fixable client-side)
 
-#### RISK-001 — Demo ledger is client-trust data
-- **Opened:** 2026-12-28 · **Area:** data integrity
-- A user can edit `localStorage` (`pwalift.demo.state.v1`) to inflate simulated totals or alter seeded rankings. **Bounded impact:** only their own device and only simulated (labelled) values; no payment, transfer or real-world claim exists anywhere in Phase 1. Load-time schema validation limits accidental corruption but not deliberate tampering — by design.
-- **Mitigation path:** the `DemoDataService` interface is the swap point for a server-authoritative ledger (Phase 2), where integrity enforcement belongs. Not a client-side fix; explicitly not pretended otherwise.
+#### RISK-001 — Demo ledger is client-trust data (mitigated for backend mode)
+- **Opened:** 2026-12-28 · **Updated:** 2026-12-28 (Phase 2.1) · **Area:** data integrity
+- A user can edit `localStorage` (`pwalift.demo.state.v1`) to inflate simulated totals. **Bounded impact:** only their own device and only simulated (labelled) values; no payment, transfer or real-world claim exists.
+- **Mitigation (Phase 2.1):** when the backend is reachable, the ledger is server-authoritative — SQLite with schema constraints, transactional budget reservation, idempotency and rate limiting; local tampering no longer affects the shared record. Residual risk remains only in static/local-only deployments, which are honest fallback mode.
+- **Status:** accepted-risk, reduced (server-authoritative path live; Postgres-grade hardening in Phase 2.3).
 
 #### RISK-002 — Share links are device-local
 - **Opened:** 2026-12-28 · **Area:** product behaviour
-- Cards live only in the creating browser's local store; `pwalift.app/share/PWL-XXXX` opened on another device shows the honest "not found" state. This is a consequence of the on-device privacy guarantee, not a bug. The not-found screen explains it and offers working paths.
-- **Mitigation path (optional, Phase 2+):** server-side card storage *without* the photo (text + score metadata only) if shareability becomes a requirement; would keep the photo itself on-device.
+- Cards live only in the creating browser's local store (including in backend mode, preserving the on-device photo guarantee); `…/share/PWL-XXXX` opened elsewhere shows the honest "not found" state. Consequence of the privacy guarantee, not a bug.
+- **Mitigation path (optional, Phase 2+):** server-side card storage *without* the photo (text + score metadata only) if shareability becomes a requirement.
 
-#### RISK-003 — No rate limiting on demo actions
-- **Opened:** 2026-12-28 · **Area:** abuse prevention
-- Nothing stops a visitor from clicking "simulate boost" fifty times; the ledger would record fifty simulated entries. In a simulation this is harmless and even useful for demos; the sponsor budget already demonstrates bounded-resource rejection. Real enforcement (per-session/IP/entity limits) belongs to the backend boundary.
-- **Mitigation path:** Phase 2 service implementation adds server-side limits; abuse-prevention notes on `/about` updated then.
+#### RISK-003 — Rate limits are device-id based (mitigation started Phase 2.1)
+- **Opened:** 2026-12-28 · **Updated:** 2026-12-28 · **Area:** abuse prevention
+- **Implemented (server-enforced):** sliding-window device rate limits on boosts/shares/score-events/featured/reset (429 + Retry-After), idempotency keys against duplicate actions, perceptual-hash duplicate-photo flagging, strict input validation, 16 KB body cap. Covered by `server/api.test.ts`.
+- **Residual:** a visitor can rotate their device id by clearing site data; IP-level limiting and reputation systems belong to a deployment gateway (Phase 2.3). Tracked, not hidden.
 
 #### RISK-004 — "Reset demonstration data" is available to any visitor
-- **Opened:** 2026-12-28 · **Area:** product behaviour
-- Intentional for a demo (recover from confusing state, judges can start clean). Only affects local data on the visitor's own device. If a persistent multi-user demo deployment ever exists, reset moves behind a confirmation surface with role gating.
-- **Status:** accepted-risk (demo-scoped).
+- **Opened:** 2026-12-28 · **Updated:** 2026-12-28 · **Area:** product behaviour
+- Intentional for demos; local-only in local mode. In backend mode the server reset is **rate-limited** (3 per 10 min per device) and gated by `ALLOW_DEMO_RESET` — the Docker image defaults it to `false` for semi-public deployments, returning `403 reset_disabled` which the UI surfaces.
+- **Status:** accepted-risk (demo-scoped), mitigated for backend deployments.
 
 ## 4. Hardening backlog (planned, tracked)
 
 | ID | Item | Target |
 | --- | --- | --- |
-| BACKLOG-001 | Production CSP (no `unsafe-inline`, `wasm-unsafe-eval` for ORT) + SRI for pinned assets; dev-config parity documented | Phase 2 |
+| BACKLOG-001 | ~~Production CSP + security headers~~ **Done (2026-12-28):** `SPA_CSP` with `wasm-unsafe-eval`, nosniff, Referrer-Policy on the production server. Remaining: SRI for pinned assets, dev-config parity | Phase 2.2 |
 | BACKLOG-002 | Signed model manifests / pinned release artifacts once a distribution story exists | Phase 2+ |
-| BACKLOG-003 | Server-side rate limits, audit trail, and authoritative ledger at the `DemoDataService` boundary | Phase 2 |
-| BACKLOG-004 | Dependency audit automation (CI job failing on new critical/high) | Phase 2 |
-| BACKLOG-005 | Browser E2E (Playwright) covering canvas scoring + card render + full ledger flow | Phase 2 |
+| BACKLOG-003 | ~~Server-side rate limits, audit trail, authoritative ledger~~ **Done (Phase 2.1):** device rate limits, idempotency, perceptual-hash checks, SQLite ledger at the `DemoDataService` boundary. Remaining: IP-level limiting + durable audit log | Phase 2.3 |
+| BACKLOG-004 | Dependency audit automation (CI job failing on new critical/high) | Phase 2.2 |
+| BACKLOG-005 | Browser E2E (Playwright) covering canvas scoring + card render + full ledger flow | Phase 2.2 |
 
 ## 5. Verification log
 
@@ -150,5 +158,6 @@
 | 2026-12-28 | `npm run typecheck` (strict) | Clean |
 | 2026-12-28 | `npm test` | 69 tests / 15 files passing (incl. new artifact-integrity and pruning tests) |
 | 2026-12-28 | `npm run build` (vite 8) | Clean production build |
+| 2026-12-28 | Phase 2.1 full audit re-run | `npm audit` 0 · typecheck (client+server) 0 errors · **108 tests / 20 files passing** · production build + server bundle clean · live stack smoke-tested end-to-end (bootstrap, transparent boost routing, idempotent replay, budget drawdown, settle sweep, featured campaign, SPA + CSP headers) · BUG-005 fixed, BUG-006 found & fixed, RISK-001/003 mitigations landed |
 
 *Next review: at the start of Phase 2, and after any dependency change.*

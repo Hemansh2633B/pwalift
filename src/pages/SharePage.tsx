@@ -108,10 +108,10 @@ export default function SharePage() {
     }
   }
 
-  const simulateBoost = (amountUsd: number) => {
+  const simulateBoost = async (amountUsd: number) => {
     setBoosting(true)
     try {
-      const result = service.createOwnerBoost({
+      const result = await service.createOwnerBoost({
         amountUsd,
         shelterId: 'transparent',
         shareCardId: card.id,
@@ -130,10 +130,10 @@ export default function SharePage() {
     }
   }
 
-  const simulateSponsorShare = () => {
+  const simulateSponsorShare = async () => {
     setBoosting(true)
     try {
-      const result = service.createSponsorShare({
+      const result = await service.createSponsorShare({
         shelterId: 'transparent',
         shareCardId: card.id,
       })

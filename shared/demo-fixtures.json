@@ -1,0 +1,140 @@
+{
+  "shelters": [
+    {
+      "id": "shl_sunrise",
+      "name": "Sunrise Street Animal Shelter",
+      "city": "Nagpur",
+      "region": "Maharashtra",
+      "focus": "Street-dog sterilization and adoption drives",
+      "monogram": "SS",
+      "intakeNote": "Runs a small intake ward and a community feeding programme.",
+      "fictional": true
+    },
+    {
+      "id": "shl_riverbend",
+      "name": "Riverbend Rescue Collective",
+      "city": "Guwahati",
+      "region": "Assam",
+      "focus": "Flood-season rescue and foster network",
+      "monogram": "RR",
+      "intakeNote": "Foster-first collective with a seasonal intake surge.",
+      "fictional": true
+    },
+    {
+      "id": "shl_hilltop",
+      "name": "Hilltop Haven Sanctuary",
+      "city": "Kodaikanal",
+      "region": "Tamil Nadu",
+      "focus": "Lifetime care for senior and special-needs animals",
+      "monogram": "HH",
+      "intakeNote": "Sanctuary model with long-term residents.",
+      "fictional": true
+    }
+  ],
+  "animals": [
+    {
+      "id": "ani_momo",
+      "name": "Momo",
+      "species": "dog",
+      "breedLabel": "Mixed breed · medium",
+      "ageMonths": 27,
+      "ageLabel": "2 yr 3 mo",
+      "shelterId": "shl_sunrise",
+      "photo": "/images/animal-momo.jpg",
+      "photoAlt": "Generated portrait of Momo, a brown mixed-breed dog looking at the camera in warm light",
+      "bio": "Came in with a healed leg injury and an unshakable habit of greeting every visitor first.",
+      "needScore": 62,
+      "fundabilityDemo": 71,
+      "intakeDate": "2026-07-14",
+      "demonstrationOnly": true
+    },
+    {
+      "id": "ani_biscuit",
+      "name": "Biscuit",
+      "species": "dog",
+      "breedLabel": "Retriever mix · puppy",
+      "ageMonths": 5,
+      "ageLabel": "5 mo",
+      "shelterId": "shl_riverbend",
+      "photo": "/images/animal-biscuit.jpg",
+      "photoAlt": "Generated portrait of Biscuit, a golden retriever puppy sitting in soft window light",
+      "bio": "Part of a flood-season litter raised in foster care; now ready for a permanent home.",
+      "needScore": 78,
+      "fundabilityDemo": 58,
+      "intakeDate": "2026-10-02",
+      "demonstrationOnly": true
+    },
+    {
+      "id": "ani_kettle",
+      "name": "Kettle",
+      "species": "cat",
+      "breedLabel": "Domestic shorthair",
+      "ageMonths": 51,
+      "ageLabel": "4 yr 3 mo",
+      "shelterId": "shl_sunrise",
+      "photo": "/images/animal-kettle.jpg",
+      "photoAlt": "Generated portrait of Kettle, a grey domestic shorthair cat on a sunlit windowsill",
+      "bio": "Quiet observer who supervises the kitten room from the highest shelf.",
+      "needScore": 55,
+      "fundabilityDemo": 66,
+      "intakeDate": "2026-05-21",
+      "demonstrationOnly": true
+    },
+    {
+      "id": "ani_juniper",
+      "name": "Juniper",
+      "species": "cat",
+      "breedLabel": "Tabby · senior",
+      "ageMonths": 135,
+      "ageLabel": "11 yr 3 mo",
+      "shelterId": "shl_hilltop",
+      "photo": "/images/animal-juniper.jpg",
+      "photoAlt": "Generated portrait of Juniper, a senior tabby cat dozing contentedly in warm light",
+      "bio": "Sanctuary resident on daily medication; the sanctuary covers lifelong care costs.",
+      "needScore": 84,
+      "fundabilityDemo": 47,
+      "intakeDate": "2025-11-30",
+      "demonstrationOnly": true
+    },
+    {
+      "id": "ani_roo",
+      "name": "Roo",
+      "species": "dog",
+      "breedLabel": "Labrador mix · senior",
+      "ageMonths": 87,
+      "ageLabel": "7 yr 3 mo",
+      "shelterId": "shl_hilltop",
+      "photo": "/images/animal-roo.jpg",
+      "photoAlt": "Generated portrait of Roo, a senior labrador mix with a grey muzzle resting outdoors",
+      "bio": "Slow walks, fast friendships. Roo is the sanctuary’s calmest resident.",
+      "needScore": 70,
+      "fundabilityDemo": 52,
+      "intakeDate": "2026-02-18",
+      "demonstrationOnly": true
+    },
+    {
+      "id": "ani_pecan",
+      "name": "Pecan",
+      "species": "rabbit",
+      "breedLabel": "Rex rabbit",
+      "ageMonths": 13,
+      "ageLabel": "1 yr 1 mo",
+      "shelterId": "shl_riverbend",
+      "photo": "/images/animal-pecan.jpg",
+      "photoAlt": "Generated portrait of Pecan, a brown rex rabbit sitting alert on a warm blanket",
+      "bio": "Surrendered after an accidental litter; Pecan is healthy and endlessly curious.",
+      "needScore": 58,
+      "fundabilityDemo": 60,
+      "intakeDate": "2026-09-08",
+      "demonstrationOnly": true
+    }
+  ],
+  "sponsor": {
+    "id": "spn_warm_paws",
+    "name": "The Warm Paws Collective",
+    "kind": "demonstration-sponsor",
+    "disclosure": "Fictional demonstration sponsor. Sponsor shares are simulated ledger events, not payments.",
+    "budgetStartUsd": 20,
+    "budgetRemainingUsd": 20
+  }
+}

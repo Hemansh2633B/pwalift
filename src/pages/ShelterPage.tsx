@@ -38,8 +38,8 @@ export default function ShelterPage() {
     [service, shelterRanking, revision],
   )
 
-  const setFeatured = (animalId: string, animalName: string) => {
-    service.setFeaturedAnimal(animalId)
+  const setFeatured = async (animalId: string, animalName: string) => {
+    await service.setFeaturedAnimal(animalId)
     setConfirmTarget(null)
     showToast({
       kind: 'success',

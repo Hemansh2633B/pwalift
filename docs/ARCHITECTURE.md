@@ -1,6 +1,6 @@
-# Pawlift Web Architecture
+# Pawlift Architecture
 
-*Describes the Phase 1 implementation as it exists in `src/`.*
+*Describes the Phase 2 implementation: web client (`src/`) + API server (`server/`) + shared fixtures.*
 
 ## Stack
 
@@ -21,19 +21,25 @@
 
 ```
 pages/  components/            (presentation)
-  └── state/DemoDataProvider   (React binding, re-render on service revisions)
+  └── state/DemoDataProvider   (React binding + backend auto-detection)
         └── services/dataService.ts   (single data-service interface)
-              ├── services/storage.ts      (localStorage boundary)
-              ├── services/ranking.ts      (pure ranking functions)
-              └── data/seed/*              (typed fixtures)
-services/scoring/*             (scoring engines)
-  └── lib/image.ts lib/pixels… (canvas + pure measurement code)
-lib/                           (format, hash, id, validation — pure)
+              ├── LocalDemoDataService    (localStorage; offline/judge mode)
+              └── RemoteDemoDataService   (backend; same interface)
+                    └── services/backend/apiClient.ts
+server/                        (Express 4 + node:sqlite — docs/API.md)
+  ├── app.ts                   routes, validation, abuse controls
+  ├── db.ts                    ALL SQL (repository layer)
+  ├── shelterRanking.ts        server routing port of the client formula
+  ├── rateLimit.ts             device sliding-window limiter
+  └── perceptual.ts            duplicate-photo detection (aHash distance)
+shared/demo-fixtures.json      SINGLE source of seed truth (client + server)
+services/scoring/*             (scoring engines — client-side only)
+lib/                           (format, hash, id, validation, image, perceptualHash — pure)
 config/                        (appConfig, model manifest contract)
 types/domain.ts                (strict domain model)
 ```
 
-Nothing above the services layer imports React-only code, and nothing below it imports React at all.
+Nothing above the services layer imports React-only code; the server never imports client runtime code (only `APP_VERSION` and the shared JSON fixtures).
 
 ## Key services
 
@@ -45,9 +51,19 @@ The single data interface: `init / reset / getState / subscribe / setFeaturedAni
 - React components consume it exclusively through `useDemoData()` (context). A backend implementation can replace the class without touching UI code.
 - Business rules enforced here: exactly one featured animal; pending entries resolve after `PENDING_TTL_MS` (2.5 s) or on next-init sweep; sponsor budget drawdown happens exactly once per entry; budget exhaustion creates a **visible rejected entry**; cards capped at 8 stored entries; persistence failure surfaces a non-fatal warning instead of data loss.
 
-### Ranking (`services/ranking.ts`)
+### Ranking (`services/ranking.ts` + `server/shelterRanking.ts`)
 
 Pure functions over state: `rankShelters` (45% need + 15% fundability gap + 25% spotlight fairness + 15% recent support deficit) and `rankAnimals` (55% need + 20% fundability gap + 15% featured bonus + 10% care tenure). Weights are published in UI copy. Deterministic; tested.
+
+The server keeps its own port of `rankShelters` for transparent boost routing. **Parity is enforced by a test** (`src/services/rankingParity.test.ts`) across five state scenarios — the UI's explanation can never contradict where the server actually routes a boost.
+
+### Backend (`server/`)
+
+- **Interface continuity:** `RemoteDemoDataService` implements the same `DemoDataService` as the local service; `DemoDataProvider` probes `GET /api/health`/`bootstrap` at startup and switches implementations transparently (offline → local mode, silently).
+- **Server-side invariants:** budget reservation in a `BEGIN IMMEDIATE` transaction; pending→simulated settlement sweep (on TTL, on boot, on reads); idempotency keys UNIQUE in storage; device rate limits via a `rate_limit_hits` sliding window; entry ownership on settle.
+- **Async interface:** action methods on `DemoDataService` return Promises so both implementations share one contract; UI handlers await them and surface refusals as toasts (no silent failures).
+- **Static + API in one process:** production serves `dist/` with a CSP (`server/app.ts` → `SPA_CSP`) and the API on the same origin; dev uses the vite proxy.
+- **Abuse controls & privacy:** score events carry score metadata + a 16-hex on-device aHash — never the photo; details in `docs/API.md §Abuse controls`.
 
 ### Scoring (`services/scoring/`)
 

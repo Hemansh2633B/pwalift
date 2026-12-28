@@ -1,7 +1,7 @@
 /** Application-wide constants. Single source of truth for product rules. */
 
 export const APP_NAME = 'Pawlift'
-export const APP_VERSION = '0.1.0-phase1'
+export const APP_VERSION = '0.2.0-phase2'
 
 export const ROUTES = {
   home: '/',
