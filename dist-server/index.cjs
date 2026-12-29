@@ -25172,6 +25172,27 @@ function optScore(value, field) {
   }
   return value;
 }
+function isSuspiciousRequestPath(rawPath) {
+  const lower = rawPath.toLowerCase();
+  if (lower.includes("%2e") || lower.includes("%2f") || lower.includes("%5c") || lower.includes("%00")) return true;
+  if (rawPath.includes("\\") || rawPath.includes("\0")) return true;
+  if (rawPath.includes("//")) return true;
+  let decoded = rawPath;
+  for (let round = 0; round < 3; round++) {
+    let next;
+    try {
+      next = decodeURIComponent(decoded);
+    } catch {
+      return true;
+    }
+    if (next === decoded) break;
+    decoded = next;
+  }
+  const decodedLower = decoded.toLowerCase();
+  if (decodedLower.includes("%2e") || decodedLower.includes("%2f") || decoded.includes("\\") || decoded.includes("\0")) return true;
+  if (decoded.split("/").some((segment) => segment === "..")) return true;
+  return false;
+}
 var SPA_CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
 function createApp(options) {
   const cfg = {
@@ -25668,6 +25689,25 @@ function createApp(options) {
     db.resetDemoData();
     db.logSecurityEvent({ deviceId, kind: "demo-reset", decision: "allow", detail: "all simulated data cleared" });
     res.json({ ok: true });
+  });
+  app.use((req, res, next) => {
+    if (req.path.startsWith("/api/")) return next();
+    if (isSuspiciousRequestPath(req.path)) {
+      let actor = "anonymous";
+      try {
+        actor = validateDeviceId(req.header("x-device-id"));
+      } catch {
+      }
+      db.logSecurityEvent({
+        deviceId: actor,
+        kind: "path-traversal",
+        decision: "reject",
+        detail: req.path.slice(0, 120)
+      });
+      res.status(404).json({ error: { code: "not_found", message: "Not found." } });
+      return;
+    }
+    next();
   });
   if (options.distDir) {
     const dist = import_node_path3.default.resolve(options.distDir);

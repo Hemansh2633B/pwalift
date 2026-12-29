@@ -183,6 +183,41 @@ function optScore(value: unknown, field: string): number | null {
 }
 
 /** Content-Security-Policy for the served SPA (BACKLOG-001, production only). */
+
+/**
+ * SECURITY (OPS-003): detects traversal-shaped request paths so they can be
+ * answered with an explicit structured 404 + audit row instead of silently
+ * falling through to the SPA fallback. This strictly narrows what the
+ * fallback serves — every legitimate SPA route and asset is plain,
+ * single-slash ASCII, so nothing real can be caught by this guard.
+ * Exported for direct unit testing (HTTP clients normalize many raw shapes).
+ */
+export function isSuspiciousRequestPath(rawPath: string): boolean {
+  const lower = rawPath.toLowerCase()
+  // Encoded dots / slashes / backslashes / null bytes (any case).
+  if (lower.includes('%2e') || lower.includes('%2f') || lower.includes('%5c') || lower.includes('%00')) return true
+  // Raw backslash or null — Windows-style separators and terminator tricks.
+  if (rawPath.includes('\\') || rawPath.includes('\0')) return true
+  // Empty segments (`//`) — never used by any SPA route; closes
+  // protocol-relative/normalization confusion at the edge.
+  if (rawPath.includes('//')) return true
+  // Multi-round decode: catches double-encoded `%252e`-style probes.
+  let decoded = rawPath
+  for (let round = 0; round < 3; round++) {
+    let next: string
+    try {
+      next = decodeURIComponent(decoded)
+    } catch {
+      return true // malformed encoding — nothing legitimate sends those
+    }
+    if (next === decoded) break
+    decoded = next
+  }
+  const decodedLower = decoded.toLowerCase()
+  if (decodedLower.includes('%2e') || decodedLower.includes('%2f') || decoded.includes('\\') || decoded.includes('\0')) return true
+  if (decoded.split('/').some((segment) => segment === '..')) return true
+  return false
+}
 export const SPA_CSP =
   "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
 
@@ -753,6 +788,28 @@ export function createApp(options: CreateAppOptions): { app: Express; db: Pawlif
   })
 
   // ------------------------------------------------------- static SPA + errors
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api/')) return next()
+    if (isSuspiciousRequestPath(req.path)) {
+      let actor = 'anonymous'
+      try {
+        actor = validateDeviceId(req.header('x-device-id'))
+      } catch {
+        // Unidentified scanner — keep the anonymous marker.
+      }
+      db.logSecurityEvent({
+        deviceId: actor,
+        kind: 'path-traversal',
+        decision: 'reject',
+        detail: req.path.slice(0, 120),
+      })
+      // Generic shape + code: no fingerprinting of the detection logic.
+      res.status(404).json({ error: { code: 'not_found', message: 'Not found.' } })
+      return
+    }
+    next()
+  })
 
   if (options.distDir) {
     const dist = path.resolve(options.distDir)

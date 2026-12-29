@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import supertest from 'supertest'
 import type { Express } from 'express'
-import { createApp } from './app'
+import { createApp, isSuspiciousRequestPath } from './app'
 import type { PawliftDb } from './db'
 
 const DEVICE = 'sec-device-000001'
@@ -206,14 +206,16 @@ describe('static file serving — path traversal is closed', () => {
 
   beforeAll(() => {
     // dist root is a subdirectory; the secret sits OUTSIDE it (its sibling) —
-    // the classic traversal target.
+    // the classic traversal target. A normal asset lives INSIDE dist to prove
+    // legitimate static serving is unaffected by the traversal guard.
     dir = mkdtempSync(join(tmpdir(), 'pwalift-static-'))
     const dist = join(dir, 'dist')
-    mkdirSync(dist, { recursive: true })
+    mkdirSync(join(dist, 'assets'), { recursive: true })
     writeFileSync(join(dist, 'index.html'), '<!doctype html><title>spa-fallback</title>')
+    writeFileSync(join(dist, 'assets', 'app.js'), 'console.log("legit-asset")')
     mkdirSync(join(dir, 'private'), { recursive: true })
     writeFileSync(join(dir, 'private', 'secret.txt'), 'TOPSECRET-NEVER-SERVE')
-    const created = createApp({ dbPath: ':memory:', allowDemoReset: true, distDir: dist })
+    const created = createApp({ dbPath: ':memory:', allowDemoReset: true, distDir: dist, adminToken: ADMIN_TOKEN })
     traversalApp = created.app
     traversalDb = created.db
   })
@@ -222,20 +224,88 @@ describe('static file serving — path traversal is closed', () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  it('never serves files outside the dist root via raw or encoded traversal', async () => {
+  // NOTE: supertest's HTTP client normalizes some raw traversal shapes before
+  // sending (e.g. /%2e%2e/x arrives as /x), so the raw-shape coverage lives in
+  // the unit test for isSuspiciousRequestPath below; this integration test
+  // uses probes that reach the server unnormalized.
+  it('REJECTS traversal-shaped probes with a structured 404 + audit row (no SPA leak, no file leak)', async () => {
     for (const path of [
-      '/%2e%2e/private/secret.txt',
       '/..%2fprivate%2fsecret.txt',
-      '/./../private/secret.txt',
-      '/private/secret.txt', // inside-temp but outside dist root
+      '/%252e%252e/private/secret.txt', // double-encoded
+      '/..%5cprivate%5csecret.txt', // encoded backslash separators
+      '/%2e%2e%2fprivate%2fsecret.txt',
     ]) {
       const res = await supertest(traversalApp).get(path)
+      expect(res.status, path).toBe(404)
+      expect(res.body.error?.code, path).toBe('not_found')
       const body = typeof res.text === 'string' ? res.text : ''
       expect(body, `path ${path} must never leak file contents`).not.toContain('TOPSECRET')
       expect(body, `path ${path} must never leak system files`).not.toContain('root:')
-      // Whatever comes back, it is the SPA fallback or a structured 404.
-      if (res.status === 200) expect(body).toContain('spa-fallback')
+      expect(body, `path ${path} must never serve the SPA either`).not.toContain('spa-fallback')
     }
+    // Every probe is auditable by operators.
+    const events = await supertest(traversalApp)
+      .get('/api/admin/security-events')
+      .set(headers())
+      .set('Authorization', `Bearer ${ADMIN_TOKEN}`)
+    expect(events.body.events.some((e: { kind: string; decision: string }) => e.kind === 'path-traversal' && e.decision === 'reject')).toBe(true)
+  })
+
+  it('legitimate SPA routes, assets and unknown clean paths pass the guard untouched', async () => {
+    for (const path of ['/', '/score', '/ledger', '/shelter', '/about', '/share/PWL-ABC234', '/some/deep/link']) {
+      const res = await supertest(traversalApp).get(path)
+      expect(res.status, path).toBe(200)
+      expect(res.text).toContain('spa-fallback')
+    }
+    const asset = await supertest(traversalApp).get('/assets/app.js')
+    expect(asset.status).toBe(200)
+    expect(asset.text).toContain('legit-asset')
+    // A clean path to a nonexistent file is normal SPA routing (client-side
+    // NotFound) — and never leaks the out-of-root secret.
+    const unknown = await supertest(traversalApp).get('/private/secret.txt')
+    expect(unknown.status).toBe(200)
+    expect(unknown.text).toContain('spa-fallback')
+  })
+})
+
+describe('isSuspiciousRequestPath — raw-shape coverage (unit, OPS-003)', () => {
+  const suspicious = [
+    '/%2e%2e/private/secret.txt',
+    '/%2E%2E/etc/passwd',
+    '/..%2fprivate%2fsecret.txt',
+    '/%2e%2e%2fetc%2fpasswd',
+    '/%252e%252e/etc/passwd',
+    '/a/../../etc/passwd',
+    '/../../etc/passwd',
+    '/..%5cprivate%5csecret.txt',
+    '/..\\private\\secret.txt',
+    '/x%00',
+    '/%00/',
+    '//score',
+    '/x//y',
+    '/x/%zz/y', // malformed encoding
+    '/a/../b',
+    '/%2e%2e',
+  ]
+  it.each(suspicious)('flags %s', (path) => {
+    expect(isSuspiciousRequestPath(path)).toBe(true)
+  })
+
+  const legit = [
+    '/',
+    '/score',
+    '/ledger?shelter=shl_sunrise'.split('?')[0],
+    '/shelter',
+    '/about',
+    '/share/PWL-ABC234',
+    '/assets/index-abc123.js',
+    '/images/animal-placeholder.svg',
+    '/favicon.svg',
+    '/a.b/c-d_e/f',
+    '/score/',
+  ]
+  it.each(legit)('passes %s', (path) => {
+    expect(isSuspiciousRequestPath(path)).toBe(false)
   })
 })
 

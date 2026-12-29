@@ -33,7 +33,7 @@ Every finding below is either **fixed with a regression test** or **documented a
 ## 3. Verified clean (checked, holds, regression-protected)
 
 - **SQL injection:** every query is parameterized; no string-built SQL anywhere (`grep`-audited across `db.ts`, `migrations.ts`, `rateLimit.ts`); query params (`?shelter=`, `?limit=`) parsed with type checks and caps (ledger limit ≤ 500).
-- **Path traversal:** static serving uses `express.static` + a fixed `sendFile(dist/index.html)` fallback; raw/encoded traversal attempts (`%2e%2e`, `..%2f`, `/./../`) return the SPA or 404 — never file contents (tested).
+- **Path traversal (hardened twice):** static serving uses `express.static` + a fixed `sendFile(dist/index.html)` fallback, and (OPS-003, 2026-12-29) a guard now **rejects traversal-shaped request paths outright** — encoded dots/slashes (`%2e`, `%2f`, `%5c`, `%00`, any case), raw backslashes/null bytes, empty `//` segments, double-encoded (`%252e`) and malformed (`%zz`) encodings — with a structured `404 not_found` + a `path-traversal` audit row, instead of the former silent SPA fall-through. Verified live with `curl --path-as-is` and by unit tests over every raw shape (`isSuspiciousRequestPath`), plus a regression that all legitimate SPA routes and assets still pass untouched. Strictly a narrowing of the fallback — it cannot weaken security.
 - **Error hygiene:** no stack traces in any response; internal errors return `500 internal` with a generic message while logging server-side as structured JSON.
 - **Budget integrity:** sponsor budget reservation runs inside `BEGIN IMMEDIATE`; **10 concurrent $5 shares against a $20 budget yield exactly 4 accepted + 6 visible rejections + $0 remaining** (concurrency regression test — the Node equivalent of the planned Go harness).
 - **Ownership:** score events, ledger settlements and idempotency replays are all device-scoped; share-card metadata is owner-scoped with `409` on foreign claims.
@@ -60,11 +60,15 @@ Every finding below is either **fixed with a regression test** or **documented a
 
 The task requested installing Go for backend attack tooling. Outcome: **not installable in this environment** — `go.dev`/`dl.google.com` (official binaries) and `archive.ubuntu.com` (apt) are network-blocked, PyPI has only a placeholder `golang 0.0.3` squatting package (executing that would itself be a supply-chain backdoor — refused on principle), and the only trusted remaining source (`golang/go` source on GitHub) requires a bootstrap toolchain downloaded from the blocked `go.dev`. An equivalent harness was therefore built **in Node** and shipped as regression tests (`server/api.security.test.ts`): parallel HTTP abuse simulation (budget overspend, idempotency races) plus per-window rate-limit stress. The recipe for the Go version, when tooling is available: a small `attack-harness` module spawning N goroutines of `net/http` clients against `/api/actions/share` with independent score events, asserting budget invariants via `/api/sponsors` — the Node tests define the exact expected outcomes (4 accepted / 6 visible rejections / 0 remaining / no 500s).
 
-## 7. Repeatable checklist
+## 7. Improvements adopted without a defect (hardening)
+
+- **OPS-003 (2026-12-29):** traversal-shaped paths (`%2e%2e`, `..%2f`, `%252e…`, `//`, malformed encodings) previously fell through to the SPA fallback (safe but scanner-unfriendly 200s). They are now rejected explicitly with a structured 404 + audit event; the decision function is exported and unit-tested over every raw shape, and legit routes/assets are regression-tested to be unaffected.
+
+## 8. Repeatable checklist
 
 1. `npm audit` — must be 0 vulnerabilities.
 2. `grep -rn "exec(\`\|\${" server/*.ts` — no dynamic SQL (all `prepare(...)` with bound params).
 3. `npm test` — includes `server/api.security.test.ts` (BUG-010…013 regressions, traversal, stack-leak, concurrency).
 4. Manual: boot with `ADMIN_TOKEN` set/unset; confirm `admin_disabled` vs authorized 200; 21 wrong tokens ⇒ 429.
-5. Manual: `curl --path-as-is` traversal probes against the production bundle.
+5. Manual: `curl --path-as-is` traversal probes against the production bundle — expected: structured `404 not_found` + `path-traversal` audit rows; legit routes stay 200.
 6. Re-run the concurrency test after any change to budget/ledger code.

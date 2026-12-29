@@ -40,6 +40,7 @@ All notable changes to Pawlift. This project adheres to [Semantic Versioning](ht
 - **BUG-012 (medium):** rate limiting is transactional (`BEGIN IMMEDIATE`), per-device timestamps monotonic (same-millisecond collisions no longer produce 500s), and a global sweep bounds table growth from device-id rotation.
 - **BUG-013 (medium):** strict JSON-number typing on all write paths (`null`/string/boolean coercion refused).
 - Audit trail added for demo resets and animal writes; path traversal, stack-leak and parameterization verified clean; concurrency proof added (parallel shares cannot overspend: 4 accepted / 6 visible rejections / $0 remaining).
+- Traversal-shaped paths (`%2e%2e`, `..%2f`, double-encoded, `//`, malformed encodings) are now **rejected explicitly** with a structured 404 + `path-traversal` audit event instead of silently falling through to the SPA — a strict narrowing with all legitimate routes regression-tested unaffected (OPS-003).
 - Suite grows 141 → **157 tests / 25 files**; `npm audit` 0; typecheck 0; build clean.
 
 ### Fixed
