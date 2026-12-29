@@ -88,7 +88,7 @@ export function Modal({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 10, scale: 0.985 }}
             transition={{ duration: 0.2, ease: 'easeOut' }}
-            className="relative z-10 w-full max-w-lg rounded-lg border border-line bg-paper shadow-lift"
+            className="relative z-10 flex max-h-[calc(100dvh-2rem)] w-full max-w-lg flex-col overflow-y-auto rounded-lg border border-line bg-paper shadow-lift"
           >
             <div className="flex items-start justify-between gap-4 border-b border-line px-5 py-4">
               <div>

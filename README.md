@@ -25,16 +25,18 @@ Pawlift turns a pet photograph into measured photo-fundability insights, directs
 
 ```bash
 npm install
-npm run dev        # http://localhost:5173
+npm run server:dev  # terminal 1 — API + SQLite on :8787
+npm run dev         # terminal 2 — web app on :5173 (proxies /api)
 ```
 
-Other scripts:
+The app auto-detects the backend: if `:8787` is unreachable it falls back to the fully functional local demonstration mode. Other scripts:
 
 ```bash
-npm run build        # typecheck + production build (dist/)
-npm run preview      # serve the production build locally
-npm run test         # vitest suite (61 tests, 13 files)
-npm run typecheck    # strict TypeScript, no emit
+npm run build        # typecheck + vite build + esbuild server bundle
+npm start            # production single-service run (API + SPA) on :8787
+npm test             # vitest suite (108 tests, 20 files)
+npm run typecheck    # strict TypeScript (client + server configs)
+docker build -t pawlift . && docker run -p 8787:8787 pawlift
 ```
 
 ## The six screens
@@ -50,9 +52,9 @@ npm run typecheck    # strict TypeScript, no emit
 
 ## Architecture in one paragraph
 
-Strict TypeScript React 18 + Vite + Tailwind, layered as `types → lib → services → state → components/pages`. All business logic lives in framework-free services (`DemoDataService`, `ranking`, scoring engines); React components depend only on interfaces, so the local demo store can be replaced by a backend and the heuristic scorer by the ONNX model without touching UI code. Inference is client-side by design (ONNX Runtime Web, code-split so nothing model-related loads until a manifest exists).
+Strict TypeScript React 18 + Vite + Tailwind, layered as `types → lib → services → state → components/pages`, backed since Phase 2 by a lightweight Node/Express API with SQLite (`node:sqlite`, zero native deps) implementing the six contract endpoints plus shelter-management writes, share-card metadata and an admin security-events view, a versioned migration runner, server-enforced abuse controls (device rate limits, device-scoped idempotency keys, perceptual-hash duplicate detection, score-event ownership) and a documented security audit with regression-tested fixes (`docs/SECURITY_AUDIT.md`). React components depend only on the `DemoDataService` interface; two implementations exist — `LocalDemoDataService` (localStorage, offline/judge-proof) and `RemoteDemoDataService` (backend) — and the provider auto-detects which to use at startup. Inference is client-side by design (ONNX Runtime Web, code-split so nothing model-related loads until a manifest exists).
 
-Details: [`docs/WEB_ARCHITECTURE.md`](docs/WEB_ARCHITECTURE.md) · Product tour: [`docs/PRODUCT_OVERVIEW.md`](docs/PRODUCT_OVERVIEW.md) · Tokens & components: [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) · Screen-by-screen behaviour: [`docs/WEB_FEATURES.md`](docs/WEB_FEATURES.md).
+Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · API: [`docs/API.md`](docs/API.md) · Database: [`docs/DATABASE.md`](docs/DATABASE.md) · Deployment: [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) · Testing: [`docs/TESTING.md`](docs/TESTING.md) · User guide: [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) · Changes: [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
 
 ## Connecting the trained model (Phase 2 entry point)
 

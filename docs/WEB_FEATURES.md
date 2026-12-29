@@ -34,7 +34,8 @@
 - Destination explainer: transparent default routing to the top-ranked shelter + formula; demo-score disclosure when applicable.
 - Simulate boost tiers ($2/$5/$10) — pending → simulated entries linked to the card.
 - Simulate sponsor share ($5) — draws down the budget; exhausted budget ⇒ visible rejection recorded in the ledger.
-- Unknown id ⇒ explanatory not-found state with working next steps.
+- **Server metadata registration** (backend mode): the card's id/score/message register with the API — never the photo; the owner's view shows the live confirmation count and sponsor attribution.
+- Unknown id ⇒ honest lookup flow: in backend mode the server record (score, sponsor, confirmations) is shown with an explicit "photo stays on the owner's device" note; a bare not-found state appears only when the server has no record either.
 
 ## 4. Ledger (`/ledger`)
 
@@ -47,7 +48,8 @@
 
 - Overview cards: animals in care, featured animal (name or "Not set"), sponsor budget remaining, simulated support.
 - "Demonstration results" disclosure: heuristics, not Model B.
-- Weekly campaign: featured-animal spotlight panel + animal ranking table (photo, name, species, age, need, fundability demo, priority, per-row "Set as featured" → confirm modal). Exactly one featured at a time; the featured row is highlighted and its button becomes "Current pick" (disabled).
+- Weekly campaign: featured-animal spotlight panel + animal ranking table (photo, name, species, age, need, fundability demo, priority, per-row *Edit* and "Set as featured" → confirm modal). Exactly one featured at a time; the featured row is highlighted and its button becomes "Current pick" (disabled).
+- **Animal editor**: *Add animal* + per-row *Edit* open a validated modal form (name, species, age, shelter, need/fundability values, breed, bio) writing through the service layer in both modes; new records use the placeholder portrait — no photo upload.
 - Transparent shelter ranking: rank, score, city/focus/intake note, and the four published components with weights.
 - Fundraising history per shelter (amounts, entry counts, share bars) derived from the ledger; recent-events list; sponsor budget card with remaining/total and progress bar.
 

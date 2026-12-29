@@ -1,14 +1,9 @@
+import fixtures from '../../../shared/demo-fixtures.json'
 import type { Sponsor } from '@/types/domain'
 
 /**
  * Demonstration sponsor. Not a real organization; the budget is a fixed
  * demonstration allowance that sponsor-share actions draw down.
+ * Source of truth: shared/demo-fixtures.json.
  */
-export const SEED_SPONSOR: Sponsor = {
-  id: 'spn_warm_paws',
-  name: 'The Warm Paws Collective',
-  kind: 'demonstration-sponsor',
-  disclosure: 'Fictional demonstration sponsor. Sponsor shares are simulated ledger events, not payments.',
-  budgetStartUsd: 20,
-  budgetRemainingUsd: 20,
-}
+export const SEED_SPONSOR: Sponsor = fixtures.sponsor as unknown as Sponsor

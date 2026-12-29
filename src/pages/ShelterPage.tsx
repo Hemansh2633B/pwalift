@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import { CalendarCheck, HandHeart, Info, Sparkles, Trophy } from 'lucide-react'
 import { useDemoData } from '@/state/DemoDataProvider'
+import type { Animal } from '@/types/domain'
 import { speciesLabel } from '@/data/lookup'
 import { formatDate, formatRelative, formatUsd } from '@/lib/format'
 import { Badge, DemoRibbon, DisclosureNote, SectionHeading } from '@/components/ui/primitives'
@@ -12,11 +13,15 @@ import { DocumentTitle } from '@/components/layout/DocumentTitle'
 import { STATUS_LABELS, StatusBadge, TYPE_LABELS, entryDestinationLabel } from '@/components/ledger/LedgerPieces'
 import { Link } from 'react-router-dom'
 import { ROUTES } from '@/config/appConfig'
+import { AnimalEditor } from '@/components/shelter/AnimalEditor'
+import { PencilLine, Plus } from 'lucide-react'
 
 export default function ShelterPage() {
   const { service, stats, revision } = useDemoData()
   const { showToast } = useToast()
   const [confirmTarget, setConfirmTarget] = useState<{ id: string; name: string } | null>(null)
+  const [editorOpen, setEditorOpen] = useState(false)
+  const [editTarget, setEditTarget] = useState<Animal | null>(null)
 
   const state = useMemo(() => service.getState(), [service, revision])
   const shelterRanking = useMemo(() => service.getShelterRanking(), [service, revision])
@@ -38,8 +43,8 @@ export default function ShelterPage() {
     [service, shelterRanking, revision],
   )
 
-  const setFeatured = (animalId: string, animalName: string) => {
-    service.setFeaturedAnimal(animalId)
+  const setFeatured = async (animalId: string, animalName: string) => {
+    await service.setFeaturedAnimal(animalId)
     setConfirmTarget(null)
     showToast({
       kind: 'success',
@@ -128,10 +133,25 @@ export default function ShelterPage() {
 
           <div className="overflow-hidden rounded-lg border border-line bg-paper">
             <div className="border-b border-line px-5 py-3.5">
-              <h3 className="text-sm font-semibold text-ink">Animal ranking — demonstration priority</h3>
-              <p className="mt-1 text-xs text-ink-faint">
-                55% need + 20% fundability gap + 15% featured bonus + 10% care tenure · recompute instantly
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-ink">Animal ranking — demonstration priority</h3>
+                  <p className="mt-1 text-xs text-ink-faint">
+                    55% need + 20% fundability gap + 15% featured bonus + 10% care tenure · recompute instantly
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="subtle"
+                  onClick={() => {
+                    setEditTarget(null)
+                    setEditorOpen(true)
+                  }}
+                >
+                  <Plus className="mr-1.5 h-4 w-4" aria-hidden />
+                  Add animal
+                </Button>
+              </div>
             </div>
             <table className="w-full text-left">
               <caption className="sr-only">Demonstration animal ranking with priority components</caption>
@@ -167,14 +187,27 @@ export default function ShelterPage() {
                       {entry.featured && <Badge tone="accent" className="ml-2">Featured</Badge>}
                     </td>
                     <td className="px-5 py-3 text-right">
-                      <Button
-                        size="sm"
-                        variant={entry.featured ? 'ghost' : 'subtle'}
-                        disabled={entry.featured}
-                        onClick={() => setConfirmTarget({ id: entry.animal.id, name: entry.animal.name })}
-                      >
-                        {entry.featured ? 'Current pick' : 'Set as featured'}
-                      </Button>
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            setEditTarget(entry.animal)
+                            setEditorOpen(true)
+                          }}
+                        >
+                          <PencilLine className="mr-1.5 h-4 w-4" aria-hidden />
+                          Edit
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant={entry.featured ? 'ghost' : 'subtle'}
+                          disabled={entry.featured}
+                          onClick={() => setConfirmTarget({ id: entry.animal.id, name: entry.animal.name })}
+                        >
+                          {entry.featured ? 'Current pick' : 'Set as featured'}
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -337,6 +370,14 @@ export default function ShelterPage() {
           </div>
         </div>
       </section>
+
+      <AnimalEditor
+        open={editorOpen}
+        onClose={() => setEditorOpen(false)}
+        service={service}
+        shelters={state.shelters.map((s) => ({ id: s.id, name: s.name }))}
+        editing={editTarget}
+      />
 
       <Modal
         open={confirmTarget !== null}

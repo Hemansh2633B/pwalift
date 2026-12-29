@@ -15,6 +15,13 @@ export default defineConfig({
     port: 5173,
     // The preview environment proxies through varying sandbox hosts.
     allowedHosts: true,
+    proxy: {
+      // Pawlift API (server/index.ts). Same-origin for the browser — no CORS.
+      '/api': {
+        target: 'http://localhost:8787',
+        changeOrigin: true,
+      },
+    },
   },
   preview: {
     host: '0.0.0.0',

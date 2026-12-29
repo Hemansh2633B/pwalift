@@ -3,7 +3,10 @@ import { useNavigate } from 'react-router-dom'
 import { ArrowRight, FlaskConical, Loader2, WandSparkles, X } from 'lucide-react'
 import { ROUTES } from '@/config/appConfig'
 import { prepareImageFile } from '@/lib/image'
+import { perceptualHash } from '@/lib/perceptualHash'
 import { resolveScoringService } from '@/services/scoring/index'
+import { apiClient, BACKEND_DISABLED } from '@/services/backend/apiClient'
+import { setLastScoreEventId } from '@/services/remoteDemoDataService'
 import type { PreparedImage, ScoreProgress, ScoreResult } from '@/services/scoring/types'
 import { useDemoData } from '@/state/DemoDataProvider'
 import { useToast } from '@/components/ui/toast'
@@ -82,6 +85,7 @@ export default function ScorePage() {
       const res = await resolution.scorer.score(prepared, setProgress, controller.signal)
       setResult(res)
       setStage('done')
+      void reportScoreEvent(res, prepared)
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return
       setStage('ready')
@@ -118,6 +122,32 @@ export default function ScorePage() {
       setCreatingCard(false)
     }
   }, [result, prepared, service, navigate, showToast])
+
+  /**
+   * Telemetry for abuse controls (docs/API.md): sends only score metadata and a
+   * 16-char on-device perceptual hash — the photo itself never leaves the device.
+   * Fire-and-forget; failures never disturb the user experience.
+   */
+  const reportScoreEvent = useCallback(
+    async (result: ScoreResult, image: PreparedImage): Promise<void> => {
+      if (BACKEND_DISABLED) return
+      try {
+        const phash = await perceptualHash(image.dataUrl).catch(() => null)
+        const res = await apiClient.scoreEvent({
+          score: Math.round(result.score),
+          source: result.source,
+          engine: result.engine.kind,
+          durationMs: result.durationMs,
+          phash,
+        })
+        // Recorded so simulated sponsor shares can reference the verified score event.
+        setLastScoreEventId(res.id)
+      } catch {
+        // Telemetry is best-effort by design.
+      }
+    },
+    [],
+  )
 
   const clearAll = useCallback(() => {
     abortRef.current?.abort()

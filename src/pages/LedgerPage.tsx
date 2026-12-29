@@ -33,14 +33,17 @@ export default function LedgerPage() {
   const entries = service.filterLedger(filter)
   const animals = service.getState().animals
 
-  const createFirstEntry = () => {
-    const result = service.createOwnerBoost({ amountUsd: 2, shelterId: 'transparent' })
+  const createFirstEntry = async () => {
+    const result = await service.createOwnerBoost({ amountUsd: 2, shelterId: 'transparent' })
     if (result.kind === 'created') {
       showToast({
         kind: 'info',
         title: `Simulated ${formatUsd(2)} boost recorded`,
         detail: `Queued for ${result.rankedShelter?.shelter.name ?? 'general care'}. Demonstration entry — not real money.`,
       })
+    } else {
+      // BUG-006 fix: refused actions must surface, never vanish.
+      showToast({ kind: 'error', title: 'Boost not created', detail: result.reason })
     }
   }
 

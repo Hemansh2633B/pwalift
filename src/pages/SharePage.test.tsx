@@ -21,7 +21,9 @@ describe('SharePage — unknown card', () => {
       </MemoryRouter>,
     )
     expect(screen.getByText('Share card not found')).toBeInTheDocument()
-    expect(screen.getByText(/cards live in local demonstration storage/i)).toBeInTheDocument()
+    expect(
+      screen.getByText(/cards are stored on the device that created them/i),
+    ).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /score a photo to create one/i })).toHaveAttribute('href', '/score')
     expect(screen.getByRole('link', { name: /open the ledger/i })).toHaveAttribute('href', '/ledger')
   })

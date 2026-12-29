@@ -60,3 +60,51 @@ describe('ShelterPage', () => {
     expect(screen.getByText('Not set')).toBeInTheDocument()
   })
 })
+
+describe('ShelterPage — animal editor', () => {
+  afterEach(() => {
+    cleanup()
+    clearDemoState()
+  })
+
+  it('adds a demonstration animal through the editor and lists it in the ranking', async () => {
+    renderShelter()
+    fireEvent.click(screen.getByRole('button', { name: /add animal/i }))
+
+    const dialog = screen.getByRole('dialog', { name: /add demonstration animal/i })
+    const nameInput = within(dialog).getByLabelText(/^name$/i)
+    fireEvent.change(nameInput, { target: { value: 'Maple' } })
+    fireEvent.change(within(dialog).getByLabelText(/age \(months\)/i), { target: { value: '7' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: /add animal/i }))
+
+    expect(await screen.findByText(/Maple added to the demonstration roster/i)).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(screen.getAllByText('Maple').length).toBeGreaterThanOrEqual(1)
+    // Six seeded animals + Maple, none featured on fresh local state.
+    expect(screen.getAllByRole('button', { name: /set as featured/i })).toHaveLength(7)
+  })
+
+  it('surfaces validation errors without closing the dialog', async () => {
+    renderShelter()
+    fireEvent.click(screen.getByRole('button', { name: /add animal/i }))
+    const dialog = screen.getByRole('dialog', { name: /add demonstration animal/i })
+    fireEvent.change(within(dialog).getByLabelText(/^name$/i), { target: { value: '' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: /add animal/i }))
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(/name must be 1/i)
+    expect(screen.getByRole('dialog', { name: /add demonstration animal/i })).toBeInTheDocument()
+  })
+
+  it('edits an existing animal and updates its row', async () => {
+    renderShelter()
+    fireEvent.click(screen.getAllByRole('button', { name: /^edit$/i })[0])
+
+    const dialog = screen.getByRole('dialog', { name: /edit /i })
+    const nameInput = within(dialog).getByLabelText(/^name$/i)
+    const originalName = (nameInput as HTMLInputElement).value
+    fireEvent.change(nameInput, { target: { value: `${originalName} II` } })
+    fireEvent.click(within(dialog).getByRole('button', { name: /save changes/i }))
+
+    expect(await screen.findByText(new RegExp(`${originalName} II updated`, 'i'))).toBeInTheDocument()
+    expect(screen.getAllByText(`${originalName} II`).length).toBeGreaterThanOrEqual(1)
+  })
+})

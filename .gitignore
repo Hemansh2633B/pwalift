@@ -14,3 +14,7 @@ dist-ssr/
 .DS_Store
 *.local
 *.log
+
+# SQLite transient sidecar files (WAL checkpointed into the main DB on close)
+data/*.db-wal
+data/*.db-shm

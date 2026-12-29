@@ -35,6 +35,6 @@ Pawlift converts a photograph of an animal into measured photo-fundability insig
 
 ## Next phase entry points
 
-- Drop a model artifact + manifest into `public/models/` → the ONNX scorer activates automatically.
-- Implement the `DemoDataService` interface against a backend to replace `localStorage`.
-- Replace `ranking.ts` heuristics with Model B outputs while keeping the published-weights explanation pattern.
+- Drop a model artifact + manifest into `public/models/` → the ONNX scorer activates automatically (hash-verified before execution).
+- ~~Implement the `DemoDataService` interface against a backend~~ **Done (Phase 2.1):** `RemoteDemoDataService` + Express/SQLite backend with device rate limits, idempotency and perceptual-hash duplicate detection — the client auto-detects the backend and falls back to local mode offline.
+- Replace `ranking.ts` heuristics with Model B outputs while keeping the published-weights explanation pattern (client/server parity is test-enforced).

@@ -55,7 +55,7 @@ export async function verifyModelArtifact(
 /**
  * ONNX-backed scorer for the trained Pawlift model.
  *
- * Activation contract (docs/WEB_ARCHITECTURE.md):
+ * Activation contract (docs/ARCHITECTURE.md):
  * - `resolveScoringService()` fetches `/models/manifest.json`.
  * - When a valid manifest exists, this scorer lazily imports `onnxruntime-web`
  *   (code-split, so nothing is downloaded in deployments without the model),

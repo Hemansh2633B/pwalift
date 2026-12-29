@@ -12,8 +12,8 @@ export function Footer() {
   const { showToast } = useToast()
   const [confirmOpen, setConfirmOpen] = useState(false)
 
-  const handleReset = () => {
-    service.reset()
+  const handleReset = async () => {
+    await service.reset()
     setConfirmOpen(false)
     showToast({
       kind: 'success',
