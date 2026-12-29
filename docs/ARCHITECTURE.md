@@ -45,7 +45,7 @@ Nothing above the services layer imports React-only code; the server never impor
 
 ### `DemoDataService` (`services/dataService.ts`)
 
-The single data interface: `init / reset / getState / subscribe / setFeaturedAnimal / getShelterRanking / getAnimalRanking / createOwnerBoost / createSponsorShare / resolveEntry / attachSponsorToCard / createShareCard / getShareCard / updateShareCardMessage / getStats / filterLedger`.
+The single data interface: `init / reset / getState / subscribe / setFeaturedAnimal / getShelterRanking / getAnimalRanking / createOwnerBoost / createSponsorShare / resolveEntry / attachSponsorToCard / createShareCard / getShareCard / updateShareCardMessage / createAnimal / updateAnimal / getShareCardRecord? / getStats / filterLedger`.
 
 - `LocalDemoDataService` is the Phase 1 implementation (in-memory state + localStorage persistence, seeded from `data/seed`).
 - React components consume it exclusively through `useDemoData()` (context). A backend implementation can replace the class without touching UI code.
@@ -60,7 +60,10 @@ The server keeps its own port of `rankShelters` for transparent boost routing. *
 ### Backend (`server/`)
 
 - **Interface continuity:** `RemoteDemoDataService` implements the same `DemoDataService` as the local service; `DemoDataProvider` probes `GET /api/health`/`bootstrap` at startup and switches implementations transparently (offline → local mode, silently).
-- **Server-side invariants:** budget reservation in a `BEGIN IMMEDIATE` transaction; pending→simulated settlement sweep (on TTL, on boot, on reads); idempotency keys UNIQUE in storage; device rate limits via a `rate_limit_hits` sliding window; entry ownership on settle.
+- **Server-side invariants:** budget reservation in a `BEGIN IMMEDIATE` transaction; pending→simulated settlement sweep (on TTL, on boot, on reads); idempotency keys UNIQUE in storage; device rate limits via a `rate_limit_hits` sliding window; entry ownership on settle; score-event device-ownership verification; share-card owner-scoped upsert.
+- **Migrations:** `server/migrations.ts` holds the ordered schema (`v1` core tables, `v2` adds `share_cards`, `model_metadata`, `security_events` and `fundraising_actions.score_event_id`); `PawliftDb` applies pending migrations transactionally at open and records `meta.schema_version` (`docs/DATABASE.md`).
+- **Structured logging:** `server/logger.ts` emits one JSON line per request and per significant decision (migration applied, animal created, throttle/reject), level-filtered by `LOG_LEVEL`; no `console.*` in the server.
+- **Admin visibility:** every allow/throttle/reject decision lands in `security_events`, readable with the deployment's `ADMIN_TOKEN` via `GET /api/admin/security-events` (timing-safe compare; absent token → the endpoint reports `admin_disabled` rather than pretending).
 - **Async interface:** action methods on `DemoDataService` return Promises so both implementations share one contract; UI handlers await them and surface refusals as toasts (no silent failures).
 - **Static + API in one process:** production serves `dist/` with a CSP (`server/app.ts` → `SPA_CSP`) and the API on the same origin; dev uses the vite proxy.
 - **Abuse controls & privacy:** score events carry score metadata + a 16-hex on-device aHash — never the photo; details in `docs/API.md §Abuse controls`.

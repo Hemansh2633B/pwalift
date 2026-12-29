@@ -22,10 +22,15 @@ export type ApiErrorCode =
   | 'unknown_shelter'
   | 'unknown_animal'
   | 'unknown_action'
+  | 'unknown_score_event'
+  | 'unknown_share_card'
+  | 'share_card_conflict'
   | 'unknown_route'
   | 'not_owner'
   | 'rate_limited'
   | 'reset_disabled'
+  | 'admin_disabled'
+  | 'admin_forbidden'
   | 'not_found'
   | 'internal'
   | 'network'
@@ -58,6 +63,19 @@ export interface ApiBootstrapResponse {
   ledger: LedgerEntry[]
   rateLimits: Record<string, number>
   ranking: Array<{ shelterId: string; rank: number; score: number }>
+}
+
+export interface ApiShareCardRecord {
+  id: string
+  createdAt: string
+  animalId: string | null
+  shelterId: string | null
+  score: number | null
+  scoreIsDemonstration: boolean
+  message: string
+  sponsorId: string | null
+  confirmationCount: number
+  imageAvailable: boolean
 }
 
 const TIMEOUT_MS = 6000
@@ -119,10 +137,10 @@ export const apiClient = {
     const query = shelterId ? `?shelter=${encodeURIComponent(shelterId)}` : ''
     return request(`/ledger${query}`, { method: 'GET' })
   },
-  boost(input: { amountUsd: number; shelterId: string | 'transparent'; animalId?: string | null; shareCardId?: string | null; idempotencyKey: string }): Promise<ApiLedgerEntryResponse> {
+  boost(input: { amountUsd: number; shelterId: string | 'transparent'; animalId?: string | null; shareCardId?: string | null; scoreEventId?: string | null; idempotencyKey: string }): Promise<ApiLedgerEntryResponse> {
     return request('/actions/boost', { method: 'POST', body: JSON.stringify(input) })
   },
-  sponsorShare(input: { shelterId: string | 'transparent'; animalId?: string | null; shareCardId?: string | null; idempotencyKey: string }): Promise<ApiLedgerEntryResponse> {
+  sponsorShare(input: { shelterId: string | 'transparent'; animalId?: string | null; shareCardId?: string | null; scoreEventId?: string | null; idempotencyKey: string }): Promise<ApiLedgerEntryResponse> {
     return request('/actions/share', { method: 'POST', body: JSON.stringify(input) })
   },
   settle(entryId: string): Promise<ApiLedgerEntryResponse> {
@@ -134,11 +152,40 @@ export const apiClient = {
   setFeatured(animalId: string): Promise<{ featuredAnimalId: string | null; featuredSince: string | null }> {
     return request('/campaign/featured', { method: 'POST', body: JSON.stringify({ animalId }) })
   },
-  scoreEvent(input: { score: number | null; source: string; engine?: string | null; durationMs?: number | null; phash?: string | null }): Promise<{ accepted: boolean; duplicateSuspected: boolean }> {
-    // Telemetry is fire-and-forget by design: failures never disturb the UX.
+  scoreEvent(input: { score: number | null; source: string; engine?: string | null; durationMs?: number | null; phash?: string | null }): Promise<{ id: string; accepted: boolean; duplicateSuspected: boolean }> {
+    // Telemetry for abuse controls (docs/API.md): score metadata + optional
+    // on-device perceptual hash only. Failures never disturb the UX.
     return request('/score-event', { method: 'POST', body: JSON.stringify(input) })
   },
   reset(): Promise<{ ok: boolean }> {
     return request('/demo/reset', { method: 'POST', body: JSON.stringify({}) })
+  },
+  async createAnimal(input: {
+    name: string
+    species: 'dog' | 'cat' | 'rabbit'
+    ageMonths: number
+    needScore: number
+    fundabilityDemo: number
+    shelterId: string
+    breedLabel?: string
+    bio?: string
+  }): Promise<{ animal: import('@/types/domain').Animal }> {
+    return request('/animals', { method: 'POST', body: JSON.stringify(input) })
+  },
+  async updateAnimal(id: string, patch: Partial<{ name: string; species: 'dog' | 'cat' | 'rabbit'; ageMonths: number; needScore: number; fundabilityDemo: number; shelterId: string; breedLabel: string; bio: string }>): Promise<{ animal: import('@/types/domain').Animal }> {
+    return request(`/animals/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) })
+  },
+  async registerShareCard(input: {
+    id: string
+    animalId: string | null
+    shelterId: string | null
+    score: number | null
+    scoreIsDemonstration: boolean
+    message: string
+  }): Promise<{ card: ApiShareCardRecord }> {
+    return request('/share-cards', { method: 'POST', body: JSON.stringify(input) })
+  },
+  async shareCardRecord(id: string): Promise<{ card: ApiShareCardRecord & { sponsorName: string | null } }> {
+    return request(`/share-cards/${encodeURIComponent(id)}`, { method: 'GET' })
   },
 }

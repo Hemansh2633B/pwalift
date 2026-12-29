@@ -1,16 +1,20 @@
 import { MAX_STORED_CARDS, PENDING_TTL_MS, SPONSOR_SHARE_USD } from '@/config/appConfig'
 import { newEntityId, newShareCardId } from '@/lib/id'
+import { ageLabelFromMonths } from '@/lib/ageLabel'
+import { validateAnimalInput } from '@/lib/animalValidation'
 import { clearDemoState, loadDemoState, saveDemoState } from '@/services/storage'
 import { computeStats, filterLedgerEntries } from '@/services/stats'
 import { rankAnimals, rankShelters, topRankedShelter } from '@/services/ranking'
 import { createSeedState } from '@/data/seed'
 import type {
+  Animal,
   DemoState,
   DemoStats,
   LedgerEntry,
   RankedAnimal,
   RankedShelter,
   ShareCard,
+  ShareCardRecord,
 } from '@/types/domain'
 
 /**
@@ -45,6 +49,15 @@ export interface DemoDataService {
   getShareCard(shareId: string): ShareCard | null
   updateShareCardMessage(shareId: string, message: string): boolean
 
+  /**
+   * Shelter management: create/edit a demonstration animal (backend-backed when
+   * connected, local demonstration store otherwise).
+   */
+  createAnimal(input: AnimalWriteInput): Promise<AnimalWriteResult>
+  updateAnimal(id: string, patch: AnimalPatchInput): Promise<AnimalWriteResult>
+  /** Server-side share-card metadata (device-local images excluded); null when unknown. */
+  getShareCardRecord?(shareId: string): Promise<ShareCardRecord | null>
+
   getStats(): DemoStats
   filterLedger(filter: LedgerFilter): LedgerEntry[]
 }
@@ -64,6 +77,32 @@ export interface SponsorShareInput {
   shareCardId?: string | null
   animalId?: string | null
 }
+
+export interface AnimalWriteInput {
+  name: string
+  species: 'dog' | 'cat' | 'rabbit'
+  ageMonths: number
+  needScore: number
+  fundabilityDemo: number
+  shelterId: string
+  breedLabel?: string
+  bio?: string
+}
+
+export interface AnimalPatchInput {
+  name?: string
+  species?: 'dog' | 'cat' | 'rabbit'
+  ageMonths?: number
+  needScore?: number
+  fundabilityDemo?: number
+  shelterId?: string
+  breedLabel?: string
+  bio?: string
+}
+
+export type AnimalWriteResult =
+  | { kind: 'created' | 'updated'; animalId: string }
+  | { kind: 'invalid'; reason: string }
 
 export interface ShareCardInput {
   imageDataUrl: string
@@ -366,5 +405,74 @@ export class LocalDemoDataService implements DemoDataService {
     }
     this.persist()
     this.notify()
+  }
+
+  // ------------------------------------------------------------- animals
+
+  async createAnimal(input: AnimalWriteInput): Promise<AnimalWriteResult> {
+    const invalid = validateAnimalInput(input)
+    if (invalid) return { kind: 'invalid', reason: invalid }
+    const animal: Animal = {
+      id: newEntityId('ani'),
+      name: input.name.trim(),
+      species: input.species,
+      breedLabel: (input.breedLabel ?? '').trim(),
+      ageMonths: Math.round(input.ageMonths),
+      ageLabel: ageLabelFromMonths(Math.round(input.ageMonths)),
+      shelterId: input.shelterId,
+      photo: '/images/animal-placeholder.svg',
+      photoAlt: `Demonstration animal ${input.name.trim()}`,
+      bio: (input.bio ?? '').trim(),
+      needScore: Math.round(input.needScore),
+      fundabilityDemo: Math.round(input.fundabilityDemo),
+      intakeDate: new Date(this.now()).toISOString().slice(0, 10),
+      demonstrationOnly: true,
+    }
+    this.state = { ...this.state, animals: [...this.state.animals, animal] }
+    this.persist()
+    this.notify()
+    return { kind: 'created', animalId: animal.id }
+  }
+
+  async updateAnimal(id: string, patch: AnimalPatchInput): Promise<AnimalWriteResult> {
+    const existing = this.state.animals.find((a) => a.id === id)
+    if (!existing) return { kind: 'invalid', reason: `No demonstration animal with id ${id}.` }
+    const merged: AnimalWriteInput = {
+      name: patch.name ?? existing.name,
+      species: patch.species ?? existing.species,
+      ageMonths: patch.ageMonths ?? existing.ageMonths,
+      needScore: patch.needScore ?? existing.needScore,
+      fundabilityDemo: patch.fundabilityDemo ?? existing.fundabilityDemo,
+      shelterId: patch.shelterId ?? existing.shelterId,
+      breedLabel: patch.breedLabel ?? existing.breedLabel,
+      bio: patch.bio ?? existing.bio,
+    }
+    const invalid = validateAnimalInput(merged)
+    if (invalid) return { kind: 'invalid', reason: invalid }
+    if (!this.state.shelters.some((s) => s.id === merged.shelterId)) {
+      return { kind: 'invalid', reason: 'Unknown shelter.' }
+    }
+    this.state = {
+      ...this.state,
+      animals: this.state.animals.map((a) =>
+        a.id === id
+          ? {
+              ...a,
+              name: merged.name.trim(),
+              species: merged.species,
+              breedLabel: (merged.breedLabel ?? '').trim(),
+              bio: (merged.bio ?? '').trim(),
+              ageMonths: Math.round(merged.ageMonths),
+              ageLabel: ageLabelFromMonths(Math.round(merged.ageMonths)),
+              needScore: Math.round(merged.needScore),
+              fundabilityDemo: Math.round(merged.fundabilityDemo),
+              shelterId: merged.shelterId,
+            }
+          : a,
+      ),
+    }
+    this.persist()
+    this.notify()
+    return { kind: 'updated', animalId: id }
   }
 }

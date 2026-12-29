@@ -2,7 +2,7 @@
 
 SQLite via **`node:sqlite`** (`DatabaseSync`) — part of the Node 22 standard library. **Zero native dependencies, zero licence cost, one-file persistence**, which makes the whole platform deployable on the cheapest possible single service. All SQL lives in `server/db.ts`; every other layer (routes, client) depends only on returned shapes, so a Postgres migration later touches exactly one file.
 
-## Schema (v1)
+## Schema (v2 — versioned migration runner)
 
 ```
 shelters            fictional demonstration shelters (fictional=1 enforced by seed)
@@ -17,7 +17,18 @@ rate_limit_hits     sliding-window hits (device_id, action, at_ms) WITHOUT ROWID
 meta                schema version marker
 ```
 
-Full DDL (constraints, indexes, CHECKs): `server/db.ts` → `MIGRATIONS`. Indexes: `idx_actions_created` (newest-first ledger), `idx_actions_shelter` (per-shelter history), `idx_score_events_device` (duplicate detection).
+Full DDL (constraints, indexes, CHECKs): `server/migrations.ts` → `MIGRATIONS`. Indexes: `idx_actions_created` (newest-first ledger), `idx_actions_shelter` (per-shelter history), `idx_score_events_device` (duplicate detection), `idx_share_cards_device`.
+
+**Migration runner** (`PawliftDb.runMigrations`): creates the `migrations` table, then for each pending `MIGRATIONS` entry (ordered by `version`) applies the SQL inside `BEGIN IMMEDIATE`, records `applied_at`, and finally writes `meta.schema_version`. Opening an existing database applies nothing (idempotent); a fresh database ends at the latest version. `resetDemoData` wipes simulated activity but never touches the `migrations` table or the seed records.
+
+### v2 additions
+
+| Table | Purpose | Notable columns / constraints |
+| --- | --- | --- |
+| `share_cards` | Server-side card **metadata** so confirmations, sponsor attribution and cross-device retrieval work while the photo stays on the owner's device | `id` `PWL-XXXXXX` PK, `device_id` FK (owner), `animal_id`/`shelter_id` FKs, `score`, `score_is_demonstration`, `sponsor_id` FK, `confirmation_count` |
+| `model_metadata` | Single row (`id = 1`) describing the scoring model: `connected`, `name`, `version`, `sha256`, `input_summary`, `updated_at` — seeded `connected = 0`, updated only from a verified artifact manifest | Honest `unavailable` state until a real model exists |
+| `security_events` | Abuse-pipeline audit trail: `kind` (e.g. `duplicate-phash`, `duplicate-action`, `rate-limit`), `decision` CHECK `allow | throttle | reject`, `detail` | Visible to operators via `GET /api/admin/security-events` |
+| `fundraising_actions` | + `score_event_id` FK — every simulated action can cite the verified analysis it was backed by | Exposed on ledger entries as `scoreEventId` |
 
 ## Integrity rules enforced by the schema
 

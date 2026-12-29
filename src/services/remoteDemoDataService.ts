@@ -9,8 +9,12 @@ import type {
   RankedAnimal,
   RankedShelter,
   ShareCard,
+  ShareCardRecord,
 } from '@/types/domain'
 import type {
+  AnimalPatchInput,
+  AnimalWriteInput,
+  AnimalWriteResult,
   DemoDataService,
   InitReport,
   LedgerFilter,
@@ -20,6 +24,25 @@ import type {
   SponsorShareInput,
   SponsorShareResult,
 } from '@/services/dataService'
+
+const LAST_SCORE_EVENT_KEY = 'pwalift.lastScoreEventId'
+
+/** Score event of the most recent on-device analysis, if any (abuse pipeline). */
+function lastScoreEventId(): string | null {
+  try {
+    return globalThis.localStorage.getItem(LAST_SCORE_EVENT_KEY)
+  } catch {
+    return null
+  }
+}
+
+export function setLastScoreEventId(id: string): void {
+  try {
+    globalThis.localStorage.setItem(LAST_SCORE_EVENT_KEY, id)
+  } catch {
+    // best-effort
+  }
+}
 
 function newIdempotencyKey(): string {
   return globalThis.crypto?.randomUUID?.() ?? `idem-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
@@ -131,6 +154,7 @@ export class RemoteDemoDataService implements DemoDataService {
         shelterId: input.shelterId,
         animalId: input.animalId ?? undefined,
         shareCardId: input.shareCardId ?? undefined,
+        scoreEventId: lastScoreEventId() ?? undefined,
         idempotencyKey: newIdempotencyKey(),
       })
       this.applyEntry(res.entry)
@@ -150,6 +174,7 @@ export class RemoteDemoDataService implements DemoDataService {
         shelterId: input.shelterId,
         animalId: input.animalId ?? undefined,
         shareCardId: input.shareCardId ?? undefined,
+        scoreEventId: lastScoreEventId() ?? undefined,
         idempotencyKey: newIdempotencyKey(),
       })
       this.applyEntry(res.entry)
@@ -192,6 +217,21 @@ export class RemoteDemoDataService implements DemoDataService {
   createShareCard(input: ShareCardInput): ShareCard {
     const card = this.overlay.create(input)
     this.notify()
+    // Register the card's METADATA with the backend (never the photo) so
+    // confirmations, sponsor attribution and cross-device retrieval work.
+    void apiClient
+      .registerShareCard({
+        id: card.id,
+        animalId: null,
+        shelterId: card.shelterId,
+        score: card.score,
+        scoreIsDemonstration: card.scoreIsDemonstration,
+        message: card.message,
+      })
+      .catch(() => {
+        // Registration is best-effort: the card remains fully usable locally.
+        this.onErrorReported?.('Share-card metadata registration failed; the card still works on this device.')
+      })
     return card
   }
 
@@ -213,5 +253,49 @@ export class RemoteDemoDataService implements DemoDataService {
 
   getStats(): DemoStats {
     return computeStats(this.getState().ledger)
+  }
+
+  async createAnimal(input: AnimalWriteInput): Promise<AnimalWriteResult> {
+    try {
+      const res = await apiClient.createAnimal(input)
+      const state = this.requireState()
+      this.state = { ...state, animals: [...state.animals, res.animal] }
+      this.notify()
+      return { kind: 'created', animalId: res.animal.id }
+    } catch (err) {
+      return this.animalError(err)
+    }
+  }
+
+  async updateAnimal(id: string, patch: AnimalPatchInput): Promise<AnimalWriteResult> {
+    try {
+      const res = await apiClient.updateAnimal(id, patch)
+      const state = this.requireState()
+      this.state = { ...state, animals: state.animals.map((a) => (a.id === id ? res.animal : a)) }
+      this.notify()
+      return { kind: 'updated', animalId: res.animal.id }
+    } catch (err) {
+      return this.animalError(err)
+    }
+  }
+
+  private animalError(err: unknown): { kind: 'invalid'; reason: string } {
+    if (err instanceof ApiError) {
+      this.onErrorReported?.(`Animal write refused by backend: ${err.code}`)
+      return { kind: 'invalid', reason: err.message }
+    }
+    throw err
+  }
+
+  /** Server-side share-card metadata (device-local images excluded). */
+  async getShareCardRecord(shareId: string): Promise<ShareCardRecord | null> {
+    try {
+      const res = await apiClient.shareCardRecord(shareId)
+      const { sponsorName, ...card } = res.card
+      return { ...card, sponsorName }
+    } catch (err) {
+      if (err instanceof ApiError && (err.code === 'unknown_share_card' || err.code === 'not_found')) return null
+      throw err
+    }
   }
 }

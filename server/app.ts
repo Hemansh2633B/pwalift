@@ -1,21 +1,27 @@
 import express, { type Express, type NextFunction, type Request, type Response } from 'express'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { APP_VERSION } from '../src/config/appConfig'
 import { BOOST_AMOUNTS_USD, RATE_LIMITS, SPONSOR_SHARE_USD, loadServerConfig } from './config'
-import { PawliftDb, type ActionRow, type AnimalRow, type ShelterRow, type SponsorRow } from './db'
+import { PawliftDb, type ActionRow, type AnimalRow, type ShareCardRow, type ShelterRow, type SponsorRow } from './db'
 import { RateLimitStore } from './rateLimit'
 import { evaluatePhash, isValidPhash } from './perceptual'
-import { rankSheltersServer, topRankedShelterId } from './shelterRanking'
+import { rankSheltersServer } from './shelterRanking'
+import { logger } from './logger'
 
 /**
  * Pawlift API (docs/API.md). Same-origin in production (single service serving
  * the SPA) and proxied via /api in development — no CORS surface by default.
  *
- * Abuse controls (docs/API.md §Abuse controls):
+ * Abuse controls (docs/API.md §Abuse controls) — every decision (allow /
+ * throttle / reject) is recorded in `security_events` for administrative
+ * visibility via the token-gated GET /api/admin/security-events:
  * - device-based sliding-window rate limits (429 + Retry-After)
  * - idempotency keys for duplicate-action protection
  * - perceptual-hash duplicate detection on score events
+ * - sponsor shares verify their associated score event and are visibly
+ *   rejected when the photo hash looks like duplicate spam
  * - strict input validation, 16 KB body cap, no image uploads
  */
 
@@ -35,6 +41,8 @@ export class ApiError extends Error {
 }
 
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/
+const SHARE_CARD_ID_PATTERN = /^PWL-[A-Z2-9]{6}$/
+const SPECIES = ['dog', 'cat', 'rabbit'] as const
 
 interface AuthenticatedRequest extends Request {
   deviceId?: string
@@ -54,6 +62,7 @@ export function toClientEntry(row: ActionRow) {
         : ({ kind: 'general-care' } as const),
     animalId: row.animal_id,
     shareCardId: row.share_card_id,
+    scoreEventId: row.score_event_id,
     sponsorId: row.sponsor_id,
     payerLabel: row.payer_label,
     rejectionReason: row.rejection_reason,
@@ -96,6 +105,32 @@ export function toClientSponsor(row: SponsorRow) {
   }
 }
 
+export function toClientShareCard(row: ShareCardRow) {
+  return {
+    id: row.id,
+    createdAt: row.created_at,
+    animalId: row.animal_id,
+    shelterId: row.shelter_id,
+    score: row.score,
+    scoreIsDemonstration: row.score_is_demonstration === 1,
+    message: row.message,
+    sponsorId: row.sponsor_id,
+    confirmationCount: row.confirmation_count,
+    /** Always false from the server: photographs never leave the owner's device. */
+    imageAvailable: false,
+  }
+}
+
+/** "4 yr 3 mo" style age label from months (matches the client's former rule). */
+export function ageLabelFromMonths(months: number): string {
+  if (months < 1) return 'under 1 mo'
+  const years = Math.floor(months / 12)
+  const rest = months % 12
+  if (years === 0) return `${months} mo`
+  if (rest === 0) return `${years} yr`
+  return `${years} yr ${rest} mo`
+}
+
 type ShelterRankInput = Parameters<typeof rankSheltersServer>[0]
 
 function rankInput(db: PawliftDb): ShelterRankInput {
@@ -130,21 +165,43 @@ function validateDeviceId(headerValue: string | undefined): string {
 
 function optString(value: unknown, maxLen: number, field: string): string | null {
   if (value === undefined || value === null) return null
-  if (typeof value !== 'string' || value.length === 0 || value.length > maxLen) {
+  // Empty strings are legitimate (e.g. an optional message cleared by the user);
+  // callers decide whether emptiness is meaningful for their field.
+  if (typeof value !== 'string' || value.length > maxLen) {
     throw new ApiError(400, 'invalid_field', `Field “${field}” must be a string of at most ${maxLen} characters.`)
   }
   return value
+}
+
+function optScore(value: unknown, field: string): number | null {
+  if (value === undefined || value === null) return null
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0 || n > 100) {
+    throw new ApiError(400, 'invalid_field', `Field “${field}” must be a number between 0 and 100.`)
+  }
+  return n
 }
 
 /** Content-Security-Policy for the served SPA (BACKLOG-001, production only). */
 export const SPA_CSP =
   "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
 
-export function createApp(options: { dbPath: string; distDir?: string | null; settleTtlMs?: number; allowDemoReset?: boolean; corsOrigin?: string | null; now?: () => number }): { app: Express; db: PawliftDb } {
+export interface CreateAppOptions {
+  dbPath: string
+  distDir?: string | null
+  settleTtlMs?: number
+  allowDemoReset?: boolean
+  corsOrigin?: string | null
+  adminToken?: string | null
+  now?: () => number
+}
+
+export function createApp(options: CreateAppOptions): { app: Express; db: PawliftDb } {
   const cfg = {
     settleTtlMs: options.settleTtlMs ?? loadServerConfig().settleTtlMs,
     allowDemoReset: options.allowDemoReset ?? loadServerConfig().allowDemoReset,
     corsOrigin: options.corsOrigin ?? null,
+    adminToken: options.adminToken ?? null,
     now: options.now ?? (() => Date.now()),
   }
   const db = new PawliftDb(options.dbPath)
@@ -153,13 +210,30 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
 
   app.disable('x-powered-by')
   app.use(express.json({ limit: '16kb' }))
+
+  // Structured request logging (one JSON line per completed request).
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const start = process.hrtime.bigint()
+    res.on('finish', () => {
+      const ms = Number(process.hrtime.bigint() - start) / 1_000_000
+      logger.info('http', {
+        method: req.method,
+        path: req.path,
+        status: res.statusCode,
+        ms: Math.round(ms * 10) / 10,
+        device: (req as AuthenticatedRequest).deviceId,
+      })
+    })
+    next()
+  })
+
   app.use((_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
     if (cfg.corsOrigin) {
       res.setHeader('Access-Control-Allow-Origin', cfg.corsOrigin)
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Device-Id, Idempotency-Key')
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS')
     }
     next()
   })
@@ -184,13 +258,41 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
     return id
   }
 
+  /** Rate-limit gate that records throttle decisions as security events. */
   const consume = (req: Request, action: Parameters<RateLimitStore['consume']>[1]): void => {
-    const decision = limiter.consume(requireDevice(req), action)
+    const deviceId = requireDevice(req)
+    const decision = limiter.consume(deviceId, action)
     if (!decision.allowed) {
+      db.logSecurityEvent({
+        deviceId,
+        kind: `rate-limit:${action}`,
+        decision: 'throttle',
+        detail: `retry-after ${decision.retryAfterSec}s`,
+      })
       throw new ApiError(429, 'rate_limited', `Too many ${action.replace('-', ' ')} actions from this device. Try again in ${decision.retryAfterSec}s.`, {
         'Retry-After': String(decision.retryAfterSec),
       })
     }
+  }
+
+  const resolveDestination = (shelterTarget: unknown): { destination: { kind: 'shelter' | 'general-care'; shelterId: string | null }; ranked: { shelterId: string; rank: number; score: number } | null } => {
+    if (shelterTarget === undefined || shelterTarget === 'transparent') {
+      const rankedAll = rankSheltersServer(rankInput(db), cfg.now())
+      const top = rankedAll[0]
+      return {
+        destination: top ? { kind: 'shelter', shelterId: top.shelterId } : { kind: 'general-care', shelterId: null },
+        ranked: top ? { shelterId: top.shelterId, rank: top.rank, score: top.score } : null,
+      }
+    }
+    if (typeof shelterTarget === 'string' && db.shelterExists(shelterTarget)) {
+      const rankedAll = rankSheltersServer(rankInput(db), cfg.now())
+      const match = rankedAll.find((r) => r.shelterId === shelterTarget)
+      return {
+        destination: { kind: 'shelter', shelterId: shelterTarget },
+        ranked: match ? { shelterId: match.shelterId, rank: match.rank, score: match.score } : null,
+      }
+    }
+    throw new ApiError(404, 'unknown_shelter', `No shelter with id “${String(shelterTarget)}”.`)
   }
 
   // ------------------------------------------------------------- contract
@@ -211,6 +313,91 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
     res.json({ animals: db.getAnimals(shelter ?? undefined).map(toClientAnimal) })
   })
 
+  app.get('/api/animals/:id', (req, res) => {
+    const id = optString(req.params.id, 64, 'id')
+    const animal = id ? db.getAnimal(id) : undefined
+    if (!animal) throw new ApiError(404, 'unknown_animal', `No animal with id “${id}”.`)
+    res.json({ animal: toClientAnimal(animal) })
+  })
+
+  app.post('/api/animals', (req, res) => {
+    consume(req, 'animal-write')
+    const body = req.body as Record<string, unknown>
+    const name = optString(body.name, 60, 'name')
+    if (!name) throw new ApiError(400, 'invalid_field', 'Field “name” is required.')
+    const species = body.species
+    if (typeof species !== 'string' || !SPECIES.includes(species as (typeof SPECIES)[number])) {
+      throw new ApiError(400, 'invalid_field', `Field “species” must be one of ${SPECIES.join(', ')}.`)
+    }
+    const ageMonths = Number(body.ageMonths)
+    if (!Number.isFinite(ageMonths) || ageMonths < 0 || ageMonths > 480) {
+      throw new ApiError(400, 'invalid_field', 'Field “ageMonths” must be a number between 0 and 480.')
+    }
+    const needScore = optScore(body.needScore, 'needScore')
+    const fundabilityDemo = optScore(body.fundabilityDemo, 'fundabilityDemo')
+    if (needScore === null || fundabilityDemo === null) {
+      throw new ApiError(400, 'invalid_field', 'Fields “needScore” and “fundabilityDemo” are required.')
+    }
+    const shelterId = optString(body.shelterId, 64, 'shelterId')
+    if (!shelterId || !db.shelterExists(shelterId)) {
+      throw new ApiError(404, 'unknown_shelter', 'Field “shelterId” must reference a known shelter.')
+    }
+    const breedLabel = optString(body.breedLabel, 60, 'breedLabel') ?? ''
+    const bio = optString(body.bio, 400, 'bio') ?? ''
+    const row = db.insertAnimal({
+      id: `ani_${randomUUID().slice(0, 12)}`,
+      shelter_id: shelterId,
+      name,
+      species,
+      breed_label: breedLabel,
+      age_months: Math.round(ageMonths),
+      age_label: ageLabelFromMonths(Math.round(ageMonths)),
+      photo: `/images/animal-placeholder.svg`,
+      photo_alt: `Demonstration animal ${name}`,
+      bio,
+      need_score: Math.round(needScore),
+      fundability_demo: Math.round(fundabilityDemo),
+      intake_date: new Date(cfg.now()).toISOString().slice(0, 10),
+    })
+    logger.info('animal created', { animalId: row.id, device: requireDevice(req) })
+    res.status(201).json({ animal: toClientAnimal(row) })
+  })
+
+  app.patch('/api/animals/:id', (req, res) => {
+    consume(req, 'animal-write')
+    const id = optString(req.params.id, 64, 'id')
+    if (!id || !db.animalExists(id)) throw new ApiError(404, 'unknown_animal', `No animal with id “${id}”.`)
+    const body = req.body as Record<string, unknown>
+    const fields: Parameters<PawliftDb['updateAnimal']>[1] = {}
+    if (body.name !== undefined) {
+      const name = optString(body.name, 60, 'name')
+      if (!name) throw new ApiError(400, 'invalid_field', 'Field “name” must be a non-empty string.')
+      fields.name = name
+    }
+    if (body.breedLabel !== undefined) fields.breed_label = optString(body.breedLabel, 60, 'breedLabel') ?? undefined
+    if (body.bio !== undefined) fields.bio = optString(body.bio, 400, 'bio') ?? undefined
+    if (body.ageMonths !== undefined) {
+      const n = Number(body.ageMonths)
+      if (!Number.isFinite(n) || n < 0 || n > 480) throw new ApiError(400, 'invalid_field', 'Field “ageMonths” must be between 0 and 480.')
+      fields.age_months = Math.round(n)
+      fields.age_label = ageLabelFromMonths(Math.round(n))
+    }
+    if (body.needScore !== undefined) fields.need_score = optScore(body.needScore, 'needScore') ?? undefined
+    if (body.fundabilityDemo !== undefined) fields.fundability_demo = optScore(body.fundabilityDemo, 'fundabilityDemo') ?? undefined
+    if (body.shelterId !== undefined) {
+      const shelterId = optString(body.shelterId, 64, 'shelterId')
+      if (!shelterId || !db.shelterExists(shelterId)) throw new ApiError(404, 'unknown_shelter', 'Field “shelterId” must reference a known shelter.')
+      fields.shelter_id = shelterId
+    }
+    const updated = db.updateAnimal(id, fields)
+    if (!updated) throw new ApiError(404, 'unknown_animal', `No animal with id “${id}”.`)
+    res.json({ animal: toClientAnimal(updated) })
+  })
+
+  app.get('/api/sponsors', (_req, res) => {
+    res.json({ sponsors: db.getSponsors().map(toClientSponsor) })
+  })
+
   app.get('/api/bootstrap', (_req, res) => {
     db.settleStale(cfg.now(), cfg.settleTtlMs)
     const campaign = db.getCampaign()
@@ -223,6 +410,7 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
       ledger: db.getActions(200).map(toClientEntry),
       rateLimits: RATE_LIMITS,
       ranking: rankSheltersServer(rankInput(db), cfg.now()),
+      model: db.getModelMetadata(),
     })
   })
 
@@ -242,10 +430,7 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
     const deviceId = requireDevice(req)
     consume(req, 'score-event')
     const body = req.body as Record<string, unknown>
-    const score = body.score === null || body.score === undefined ? null : Number(body.score)
-    if (score !== null && (!Number.isFinite(score) || score < 0 || score > 100)) {
-      throw new ApiError(400, 'invalid_field', 'Field “score” must be a number between 0 and 100, or null.')
-    }
+    const score = body.score === null || body.score === undefined ? null : optScore(body.score, 'score')
     const source = optString(body.source, 40, 'source')
     if (!source) throw new ApiError(400, 'invalid_field', 'Field “source” is required.')
     const engine = optString(body.engine, 60, 'engine')
@@ -264,7 +449,7 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
       const since = cfg.now() - RATE_LIMITS.windowMs
       duplicate = evaluatePhash(phash, db.recentPhashes(deviceId, since))
     }
-    db.insertScoreEvent({
+    const event = db.insertScoreEvent({
       id: `sce_${randomUUID()}`,
       createdAt: new Date(cfg.now()).toISOString(),
       deviceId,
@@ -274,7 +459,20 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
       durationMs,
       phash,
     })
-    res.status(201).json({ accepted: true, duplicateSuspected: duplicate?.duplicateSuspected ?? false, nearestDistance: duplicate?.nearestDistance ?? null })
+    if (duplicate?.duplicateSuspected) {
+      db.logSecurityEvent({
+        deviceId,
+        kind: 'duplicate-phash',
+        decision: 'reject',
+        detail: `score event ${event.id} flagged (distance ${duplicate.nearestDistance})`,
+      })
+    }
+    res.status(201).json({
+      id: event.id,
+      accepted: true,
+      duplicateSuspected: duplicate?.duplicateSuspected ?? false,
+      nearestDistance: duplicate?.nearestDistance ?? null,
+    })
   })
 
   app.post('/api/actions/boost', (req, res) => {
@@ -284,6 +482,7 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
     if (idempotencyKey) {
       const existing = db.findActionByIdempotencyKey(idempotencyKey)
       if (existing) {
+        db.logSecurityEvent({ deviceId, kind: 'duplicate-action', decision: 'allow', detail: `idempotent replay of ${existing.id}` })
         res.json({ entry: toClientEntry(existing), replayed: true })
         return
       }
@@ -297,23 +496,17 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
     const animalId = optString(body.animalId, 64, 'animalId')
     if (animalId && !db.animalExists(animalId)) throw new ApiError(404, 'unknown_animal', `No animal with id “${animalId}”.`)
     const shareCardId = optString(body.shareCardId, 24, 'shareCardId')
-
-    const shelterTarget = body.shelterId === undefined ? 'transparent' : body.shelterId
-    let destination: { kind: 'shelter' | 'general-care'; shelterId: string | null }
-    let ranked: { shelterId: string; rank: number; score: number } | null = null
-    if (shelterTarget === 'transparent') {
-      const rankedAll = rankSheltersServer(rankInput(db), cfg.now())
-      const top = rankedAll[0]
-      destination = top ? { kind: 'shelter', shelterId: top.shelterId } : { kind: 'general-care', shelterId: null }
-      if (top) ranked = { shelterId: top.shelterId, rank: top.rank, score: top.score }
-    } else if (typeof shelterTarget === 'string' && db.shelterExists(shelterTarget)) {
-      destination = { kind: 'shelter', shelterId: shelterTarget }
-      const rankedAll = rankSheltersServer(rankInput(db), cfg.now())
-      const match = rankedAll.find((r) => r.shelterId === shelterTarget)
-      if (match) ranked = { shelterId: match.shelterId, rank: match.rank, score: match.score }
-    } else {
-      throw new ApiError(404, 'unknown_shelter', `No shelter with id “${String(shelterTarget)}”.`)
+    if (shareCardId && !db.getShareCard(shareCardId)) {
+      throw new ApiError(404, 'unknown_share_card', `No share card with id “${shareCardId}”.`)
     }
+    const scoreEventId = optString(body.scoreEventId, 64, 'scoreEventId')
+    if (scoreEventId) {
+      const event = db.getScoreEvent(scoreEventId)
+      if (!event) throw new ApiError(404, 'unknown_score_event', 'Field “scoreEventId” does not reference a known score event.')
+      if (event.device_id !== deviceId) throw new ApiError(403, 'not_owner', 'Score events belong to the device that created them.')
+    }
+
+    const { destination, ranked } = resolveDestination(body.shelterId)
 
     const entry = db.insertAction({
       id: `act_${randomUUID()}`,
@@ -332,7 +525,12 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
       note: 'Simulated demonstration action — not real money.',
       device_id: deviceId,
       idempotency_key: idempotencyKey,
+      score_event_id: scoreEventId,
     })
+    if (shareCardId) {
+      db.confirmShareCard(shareCardId)
+    }
+    db.logSecurityEvent({ deviceId, kind: 'owner-boost', decision: 'allow', detail: entry.id })
     res.status(201).json({ entry: toClientEntry(entry), rankedShelter: ranked, replayed: false })
   })
 
@@ -343,6 +541,7 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
     if (idempotencyKey) {
       const existing = db.findActionByIdempotencyKey(idempotencyKey)
       if (existing) {
+        db.logSecurityEvent({ deviceId, kind: 'duplicate-action', decision: 'allow', detail: `idempotent replay of ${existing.id}` })
         res.json({ entry: toClientEntry(existing), replayed: true })
         return
       }
@@ -352,18 +551,58 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
     const animalId = optString(body.animalId, 64, 'animalId')
     if (animalId && !db.animalExists(animalId)) throw new ApiError(404, 'unknown_animal', `No animal with id “${animalId}”.`)
     const shareCardId = optString(body.shareCardId, 24, 'shareCardId')
-
-    const shelterTarget = body.shelterId === undefined ? 'transparent' : body.shelterId
-    let destination: { kind: 'shelter' | 'general-care'; shelterId: string | null }
-    if (shelterTarget === 'transparent') {
-      const top = topRankedShelterId(rankInput(db), cfg.now())
-      destination = top ? { kind: 'shelter', shelterId: top } : { kind: 'general-care', shelterId: null }
-    } else if (typeof shelterTarget === 'string' && db.shelterExists(shelterTarget)) {
-      destination = { kind: 'shelter', shelterId: shelterTarget }
-    } else {
-      throw new ApiError(404, 'unknown_shelter', `No shelter with id “${String(shelterTarget)}”.`)
+    if (shareCardId && !db.getShareCard(shareCardId)) {
+      throw new ApiError(404, 'unknown_share_card', `No share card with id “${shareCardId}”.`)
     }
 
+    // Verify the associated score event (required for the verification pipeline
+    // when provided; must exist and belong to this device).
+    const scoreEventId = optString(body.scoreEventId, 64, 'scoreEventId')
+    let scoreEvent = null
+    if (scoreEventId) {
+      scoreEvent = db.getScoreEvent(scoreEventId) ?? null
+      if (!scoreEvent) throw new ApiError(404, 'unknown_score_event', 'Field “scoreEventId” does not reference a known score event.')
+      if (scoreEvent.device_id !== deviceId) throw new ApiError(403, 'not_owner', 'Score events belong to the device that created them.')
+    }
+
+    // Duplicate-photo abuse gate: a sponsor share tied to a flagged score event
+    // is REJECTED — visibly in the ledger, never silently.
+    if (scoreEvent?.phash) {
+      const since = cfg.now() - RATE_LIMITS.windowMs
+      const verdict = evaluatePhash(scoreEvent.phash, db.recentPhashes(deviceId, since))
+      if (verdict.duplicateSuspected) {
+        const { destination } = resolveDestination(body.shelterId)
+        const sponsor = db.getSponsor()
+        const entry = db.insertAction({
+          id: `act_${randomUUID()}`,
+          created_at: new Date(cfg.now()).toISOString(),
+          resolved_at: new Date(cfg.now()).toISOString(),
+          type: 'sponsor-share',
+          status: 'rejected',
+          amount_usd: SPONSOR_SHARE_USD,
+          destination_kind: destination.kind,
+          shelter_id: destination.shelterId,
+          animal_id: animalId,
+          share_card_id: shareCardId,
+          sponsor_id: sponsor.id,
+          payer_label: `${sponsor.name} (demonstration sponsor)`,
+          rejection_reason: 'Duplicate photo suspected — sponsor share declined by abuse controls.',
+          note: 'Simulated demonstration action — not real money.',
+          device_id: deviceId,
+          idempotency_key: idempotencyKey,
+          score_event_id: scoreEvent.id,
+        })
+        db.logSecurityEvent({ deviceId, kind: 'duplicate-phash', decision: 'reject', detail: `sponsor share ${entry.id} declined` })
+        res.status(201).json({
+          entry: toClientEntry(entry),
+          sponsor: { ...toClientSponsor(sponsor), budgetRemainingUsd: db.getSponsor().budget_remaining_usd },
+          replayed: false,
+        })
+        return
+      }
+    }
+
+    const { destination } = resolveDestination(body.shelterId)
     const sponsor = db.getSponsor()
     const entry = db.createSponsorShareTxn({
       id: `act_${randomUUID()}`,
@@ -376,7 +615,9 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
       sponsorName: sponsor.name,
       deviceId,
       idempotencyKey,
+      scoreEventId: scoreEventId,
     })
+    db.logSecurityEvent({ deviceId, kind: 'sponsor-share', decision: 'allow', detail: `${entry.id} (${entry.status})` })
     res.status(201).json({
       entry: toClientEntry(entry),
       sponsor: { ...toClientSponsor(sponsor), budgetRemainingUsd: db.getSponsor().budget_remaining_usd },
@@ -412,6 +653,74 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
     db.setFeaturedAnimal(animalId, new Date(cfg.now()).toISOString())
     const campaign = db.getCampaign()
     res.json({ featuredAnimalId: campaign.featured_animal_id, featuredSince: campaign.featured_since })
+  })
+
+  // ---------------------------------------------------------- share cards
+
+  app.post('/api/share-cards', (req, res) => {
+    consume(req, 'share-card')
+    const deviceId = requireDevice(req)
+    const body = req.body as Record<string, unknown>
+    const id = optString(body.id, 24, 'id')
+    if (!id || !SHARE_CARD_ID_PATTERN.test(id)) {
+      throw new ApiError(400, 'invalid_field', 'Field “id” must be a share-card identifier of the form PWL-XXXXXX.')
+    }
+    const animalId = optString(body.animalId, 64, 'animalId')
+    if (animalId && !db.animalExists(animalId)) throw new ApiError(404, 'unknown_animal', `No animal with id “${animalId}”.`)
+    const shelterId = optString(body.shelterId, 64, 'shelterId')
+    if (shelterId && !db.shelterExists(shelterId)) throw new ApiError(404, 'unknown_shelter', `No shelter with id “${shelterId}”.`)
+    const score = optScore(body.score, 'score')
+    const scoreIsDemonstration = body.scoreIsDemonstration !== false
+    const message = optString(body.message, 180, 'message') ?? ''
+
+    const { card, outcome } = db.upsertShareCard({
+      id,
+      createdAt: new Date(cfg.now()).toISOString(),
+      deviceId,
+      animalId,
+      shelterId,
+      score,
+      scoreIsDemonstration,
+      message,
+    })
+    if (outcome === 'conflict') {
+      throw new ApiError(409, 'share_card_conflict', `Share card ${id} already belongs to another device.`)
+    }
+    // created AND updated (owner refreshing metadata) both succeed idempotently.
+    res.status(201).json({ card: toClientShareCard(card) })
+  })
+
+  app.get('/api/share-cards/:id', (req, res) => {
+    const id = optString(req.params.id, 24, 'id')
+    const card = id ? db.getShareCard(id) : undefined
+    if (!card) throw new ApiError(404, 'unknown_share_card', `No share card with id “${id}”.`)
+    const sponsor = card.sponsor_id ? db.getSponsors().find((s) => s.id === card.sponsor_id) ?? null : null
+    res.json({
+      card: { ...toClientShareCard(card), sponsorName: sponsor?.name ?? null },
+    })
+  })
+
+  // ---------------------------------------------------------------- model
+
+  app.get('/api/model', (_req, res) => {
+    res.json({ model: db.getModelMetadata() })
+  })
+
+  // ---------------------------------------------------------------- admin
+
+  app.get('/api/admin/security-events', (req, res) => {
+    if (!cfg.adminToken) {
+      throw new ApiError(403, 'admin_disabled', 'Administrative visibility is disabled on this deployment (no ADMIN_TOKEN configured).')
+    }
+    const header = req.header('authorization') ?? ''
+    const presented = Buffer.from(header.replace(/^Bearer\s+/i, ''))
+    const expected = Buffer.from(cfg.adminToken)
+    if (presented.length !== expected.length || !timingSafeEqual(presented, expected)) {
+      throw new ApiError(403, 'admin_forbidden', 'Invalid admin token.')
+    }
+    const limitRaw = Number.parseInt(String(req.query.limit ?? '100'), 10)
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), 500) : 100
+    res.json({ events: db.getSecurityEvents(limit) })
   })
 
   app.post('/api/demo/reset', (req, res) => {
@@ -456,9 +765,34 @@ export function createApp(options: { dbPath: string; distDir?: string | null; se
       res.status(400).json({ error: { code: 'invalid_json', message: 'Request body is not valid JSON.' } } satisfies ApiErrorShape)
       return
     }
-    console.error('[pawlift-api] unhandled error:', err)
+    logger.error('unhandled error', { err: String(err) })
     res.status(500).json({ error: { code: 'internal', message: 'Unexpected server error. Nothing was recorded.' } } satisfies ApiErrorShape)
   })
 
   return { app, db }
+}
+
+/**
+ * Syncs the trained-model manifest (if the deployment ships one) into the
+ * model_metadata table so GET /model and /bootstrap can report it.
+ */
+export function syncModelMetadataFromManifest(db: PawliftDb, cwd: string = process.cwd()): boolean {
+  const manifestPath = path.join(cwd, 'public', 'models', 'manifest.json')
+  if (!existsSync(manifestPath)) return false
+  try {
+    const raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>
+    const input = raw.input as { width?: number; height?: number } | undefined
+    db.setModelMetadata({
+      connected: true,
+      name: typeof raw.version === 'string' ? 'Pawlift photo-fundability model (Pawpularity-based)' : null,
+      version: typeof raw.version === 'string' ? raw.version : null,
+      sha256: typeof raw.sha256 === 'string' ? raw.sha256 : null,
+      inputSummary: input ? `${input.width}×${input.height}` : null,
+    })
+    logger.info('model manifest synced', { version: String(raw.version ?? '') })
+    return true
+  } catch (err) {
+    logger.warn('model manifest unreadable', { err: String(err) })
+    return false
+  }
 }

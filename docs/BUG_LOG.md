@@ -103,9 +103,32 @@
 - **Resolution:** refused results now surface an explicit error toast with the reason.
 - **Status:** fixed (2026-12-28). **Guard:** "rapid-fire boosts" step in the judge checklist (`docs/TESTING.md`); rate-limit path covered by `server/api.test.ts`.
 
-### Accessibility
+#### BUG-007 — Owner re-registering a share card got a false conflict
+- **Opened:** 2026-12-29 · **Severity:** medium · **Area:** share workflow / API semantics
+- **Description:** `PawliftDb.upsertShareCard` returned the same flag for "updated by owner" and "id claimed by another device", so the endpoint answered the owner's legitimate metadata refresh (e.g. re-registering after an offline card creation) with `409 share_card_conflict`. Found by live-stack smoke, not by reading code.
+- **Resolution:** the repository now distinguishes `created | updated | conflict`; the endpoint returns `201` for both create and owner update, `409 share_card_conflict` only for a foreign device.
+- **Status:** fixed (2026-12-29). **Guard:** `server/migrations.test.ts` repository upsert test + `server/api.v2.test.ts` register/update/conflict/retrieval flow.
 
-#### A11Y-001 — Mobile navigation panel had no focus containment
+#### BUG-008 — Empty optional strings rejected by the API validator
+- **Opened:** 2026-12-29 · **Severity:** low · **Area:** input validation contract
+- **Description:** `optString` rejected `""`, so a share card with a cleared message (`message: ""`) — exactly what the client sends — would have been refused with `400 invalid_field`. Found during the Phase 2 smoke pass.
+- **Resolution:** empty strings are accepted for optional string fields; required fields (`name`) and the PATCH name guard still reject emptiness explicitly.
+- **Status:** fixed (2026-12-29). **Guard:** `server/api.v2.test.ts` owner re-register with `message: ""`; empty-name cases stay `400`.
+
+#### BUG-009 — Tall modal dialogs could clip on short viewports
+- **Opened:** 2026-12-29 · **Severity:** low · **Area:** responsive / a11y
+- **Description:** the modal panel had no max-height or vertical scroll; the new animal editor (8 fields) overflows a short landscape phone viewport, hiding the header and the submit button.
+- **Resolution:** panel is now a vertically scrollable column capped at `calc(100dvh - 2rem)`; width behaviour unchanged (`w-full max-w-lg` fits 360 px).
+- **Status:** fixed (2026-12-29). **Guard:** manual width check 360–1440 (`docs/TESTING.md`); modal-based page suites still pass.
+
+### Detection-semantics resolutions
+
+#### Perceptual-hash semantics — documented, test corrected (not a bug)
+- **Opened:** 2026-12-28 · **Resolved:** 2026-12-29 · **Area:** abuse detection
+- The duplicate detector intentionally uses **2-bit tolerance** (near-identical hashes count as identical) and flags only at **≥3 identical hashes inside the window** (`duplicateThreshold = 3`). An earlier test expected a hard exact-match rejection — the test was wrong, the semantics are correct for spam-burst detection (one honest re-share must stay possible).
+- **Guard:** `server/perceptual.test.ts` asserts the threshold behaviour; `server/api.v2.test.ts` proves a same-photo share burst produces a *visible* rejected ledger entry (with no budget consumption) once the threshold trips.
+
+### Accessibility
 - **Opened:** 2026-12-28 · **Severity:** medium · **Area:** a11y
 - **Description:** the mobile nav moved focus into the panel on open and restored it on Escape, but Tab/Shift+Tab could escape the panel into background content while it was open.
 - **Resolution:** Tab now cycles within the open panel (first↔last), Escape and route changes restore focus to the trigger — matching the Modal's behaviour.
@@ -125,9 +148,9 @@
 - **Status:** accepted-risk, reduced (server-authoritative path live; Postgres-grade hardening in Phase 2.3).
 
 #### RISK-002 — Share links are device-local
-- **Opened:** 2026-12-28 · **Area:** product behaviour
-- Cards live only in the creating browser's local store (including in backend mode, preserving the on-device photo guarantee); `…/share/PWL-XXXX` opened elsewhere shows the honest "not found" state. Consequence of the privacy guarantee, not a bug.
-- **Mitigation path (optional, Phase 2+):** server-side card storage *without* the photo (text + score metadata only) if shareability becomes a requirement.
+- **Opened:** 2026-12-28 · **Updated:** 2026-12-29 (Phase 2) · **Area:** product behaviour
+- The **photo layer** is still device-local by guarantee; in backend mode the card's *metadata* (id, score, message, sponsor attribution, confirmation count) is registered server-side, so `…/share/PWL-XXXXXX` opened on another device now shows an honest record view — explicitly stating the photo stays on the owner's device — instead of a bare not-found.
+- **Status:** reduced (cross-device metadata retrieval live; the photo never leaves the creating device, and `imageAvailable` is always `false` in server responses).
 
 #### RISK-003 — Rate limits are device-id based (mitigation started Phase 2.1)
 - **Opened:** 2026-12-28 · **Updated:** 2026-12-28 · **Area:** abuse prevention
@@ -158,6 +181,7 @@
 | 2026-12-28 | `npm run typecheck` (strict) | Clean |
 | 2026-12-28 | `npm test` | 69 tests / 15 files passing (incl. new artifact-integrity and pruning tests) |
 | 2026-12-28 | `npm run build` (vite 8) | Clean production build |
+| 2026-12-29 | Phase 2 completion audit | `npm audit` 0 · typecheck (client+server) 0 errors · **141 tests / 24 files passing** · production build + server bundle clean (prod smoke: migrations v1+v2 logged, CSP header, animal create 201) · live-stack smoke re-run post-rewrite covering every new endpoint, the sponsor-share verification pipeline (score-event ownership, duplicate-photo visible rejection, budget exhaustion), share-card upsert/conflict/retrieval and admin token paths · BUG-007/008/009 found & fixed, RISK-002 reduced |
 | 2026-12-28 | Phase 2.1 full audit re-run | `npm audit` 0 · typecheck (client+server) 0 errors · **108 tests / 20 files passing** · production build + server bundle clean · live stack smoke-tested end-to-end (bootstrap, transparent boost routing, idempotent replay, budget drawdown, settle sweep, featured campaign, SPA + CSP headers) · BUG-005 fixed, BUG-006 found & fixed, RISK-001/003 mitigations landed |
 
 *Next review: at the start of Phase 2, and after any dependency change.*

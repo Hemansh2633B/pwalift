@@ -84,6 +84,27 @@ export interface LedgerEntry {
   note: string
 }
 
+/**
+ * Server-side share-card METADATA record. The photographic layer never leaves
+ * the owner's device — `imageAvailable` is always false for other viewers.
+ */
+export interface ShareCardRecord {
+  id: string
+  createdAt: string
+  animalId: string | null
+  shelterId: string | null
+  score: number | null
+  scoreIsDemonstration: boolean
+  message: string
+  sponsorId: string | null
+  /** Number of simulated share confirmations recorded for this card. */
+  confirmationCount: number
+  /** Display name of the attribution sponsor, resolved server-side; null when none. */
+  sponsorName: string | null
+  /** Always false from the server: the photo lives only on the owner's device. */
+  imageAvailable: boolean
+}
+
 export interface ShareCard {
   /** Human-friendly identifier, e.g. PWL-7K3M9Q. */
   id: string

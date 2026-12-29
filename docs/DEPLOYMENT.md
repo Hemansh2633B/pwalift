@@ -22,10 +22,12 @@ Development is two processes: `npm run server:dev` (API on 8787) + `npm run dev`
 | `ALLOW_DEMO_RESET` | `true` (dev) / `false` (Docker) | Gates `POST /api/demo/reset` |
 | `CORS_ORIGIN` | — | Set only when the SPA is hosted on another origin |
 | `DIST_DIR` | `./dist` | Set empty (`DIST_DIR=`) to run API-only |
+| `LOG_LEVEL` | `info` | Structured JSON log verbosity (`debug`, `info`, `warn`, `error`) |
+| `ADMIN_TOKEN` | — | ≥16 chars; enables `GET /api/admin/security-events` (Bearer). Unset ⇒ the endpoint reports `403 admin_disabled` rather than failing open |
 | `VITE_API_BASE_URL` (client build) | `/api` | Only needed for split hosting |
 | `VITE_DISABLE_BACKEND` (client build) | — | `1` forces local demo mode (static hosting) |
 
-No secrets are required or used — the demo has no payment provider and the model artifact is a public static file.
+No credentials or payment secrets are required or used — the demo has no payment provider and the model artifact is a public static file. `ADMIN_TOKEN` is an operator visibility token for abuse-decision logs, never a user credential; a value shorter than 16 characters is ignored (fail-closed).
 
 ## Docker
 

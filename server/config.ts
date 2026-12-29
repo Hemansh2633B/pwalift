@@ -14,6 +14,12 @@ export interface ServerConfig {
   /** Optional CORS origin when the API is served separately from the SPA. */
   corsOrigin: string | null
   distDir: string | null
+  /**
+   * Bearer token gating the admin visibility endpoint. Optional — when unset,
+   * GET /api/admin/* returns 403 admin_disabled. Read from env only; never
+   * hardcoded and never shipped to the client.
+   */
+  adminToken: string | null
 }
 
 function intEnv(name: string, fallback: number): number {
@@ -31,6 +37,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     allowDemoReset: env.ALLOW_DEMO_RESET !== 'false',
     corsOrigin: env.CORS_ORIGIN ?? null,
     distDir: env.DIST_DIR === '' ? null : (env.DIST_DIR ?? path.resolve(process.cwd(), 'dist')),
+    adminToken: env.ADMIN_TOKEN && env.ADMIN_TOKEN.length >= 16 ? env.ADMIN_TOKEN : null,
   }
 }
 
@@ -42,6 +49,8 @@ export const RATE_LIMITS = {
   'sponsor-share': 10,
   'score-event': 30,
   'campaign-featured': 10,
+  'animal-write': 15,
+  'share-card': 20,
   'demo-reset': 3,
 } as const
 

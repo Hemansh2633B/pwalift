@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { BadgeCheck, Copy, Download, HandCoins, Share2, ShieldQuestion, Sparkles } from 'lucide-react'
 import { ROUTES, SPONSOR_SHARE_USD, BOOST_TIERS_USD } from '@/config/appConfig'
@@ -10,8 +10,18 @@ import { Button, ButtonLink } from '@/components/ui/Button'
 import { Badge, DisclosureNote, EmptyState } from '@/components/ui/primitives'
 import { ShareCardPreview } from '@/components/share/ShareCardPreview'
 import { DocumentTitle } from '@/components/layout/DocumentTitle'
+import type { ShareCardRecord } from '@/types/domain'
 
 const MAX_MESSAGE_LENGTH = 180
+
+function Meta({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-lg border border-line bg-paper px-4 py-3">
+      <dt className="text-[13px] font-medium text-ink-muted">{label}</dt>
+      <dd className="mt-1 font-display text-lg text-ink">{value}</dd>
+    </div>
+  )
+}
 
 export default function SharePage() {
   const { shareId } = useParams<{ shareId: string }>()
@@ -23,32 +33,111 @@ export default function SharePage() {
   const [boosting, setBoosting] = useState(false)
   const blobRef = useRef<Blob | null>(null)
   blobRef.current = blob
+  const [serverRecord, setServerRecord] = useState<ShareCardRecord | null>(null)
+  useEffect(() => {
+    const fetchRecord = service.getShareCardRecord?.bind(service)
+    if (!shareId || !fetchRecord) return
+    let cancelled = false
+    void fetchRecord(shareId)
+      .then((r) => {
+        if (!cancelled) setServerRecord(r)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [shareId, service, revision])
 
   const ranked = service.getShelterRanking()
   const topShelter = ranked[0] ?? null
   const cardShelter = card ? service.getState().shelters.find((s) => s.id === card.shelterId) ?? null : null
 
+  // Cross-device retrieval: when the card is not on this device, fetch its
+  // server-side metadata (the photo itself stays on the owner's device).
+  const [record, setRecord] = useState<ShareCardRecord | null>(null)
+  const [recordFailed, setRecordFailed] = useState(false)
+  useEffect(() => {
+    const fetchRecord = service.getShareCardRecord?.bind(service)
+    if (card || !shareId) {
+      setRecord(null)
+      setRecordFailed(false)
+      return
+    }
+    if (!fetchRecord) {
+      // Local demonstration mode: there is no server record to consult, so an
+      // unknown identifier is simply not found.
+      setRecord(null)
+      setRecordFailed(true)
+      return
+    }
+    let cancelled = false
+    void fetchRecord(shareId)
+      .then((r) => {
+        if (cancelled) return
+        setRecord(r)
+        setRecordFailed(r === null)
+      })
+      .catch(() => {
+        if (!cancelled) setRecordFailed(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [card, shareId, service])
+
   if (!card || !shareId) {
     return (
       <div className="mx-auto max-w-shell px-4 py-16 sm:px-6 lg:px-8">
         <DocumentTitle title="Share card" />
-        <EmptyState
-          icon={<ShieldQuestion className="h-5 w-5" aria-hidden />}
-          title="Share card not found"
-          body={
-            shareId
-              ? `No demonstration card with the identifier “${shareId}” exists on this device. Cards live in local demonstration storage — they are not uploaded anywhere.`
-              : 'This route needs a card identifier.'
-          }
-          action={
-            <div className="flex flex-wrap items-center justify-center gap-3">
-              <ButtonLink to={ROUTES.score}>Score a photo to create one</ButtonLink>
+        {record ? (
+          <section aria-label="Share card record" className="mx-auto max-w-prose">
+            <h1 className="font-display text-display-lg text-ink">Card {record.id}</h1>
+            <p className="mt-3 text-[15px] leading-relaxed text-ink-muted">
+              This card was created on another device, so its photograph stays on the owner's device — only the card's
+              metadata is stored centrally. Here is the honest record:
+            </p>
+            <dl className="mt-6 grid gap-3 sm:grid-cols-2">
+              <Meta label="Fundability estimate" value={record.score !== null ? `${Math.round(record.score)} / 100${record.scoreIsDemonstration ? ' · demonstration' : ''}` : 'Not scored'} />
+              <Meta label="Linked simulated actions" value={String(record.confirmationCount)} />
+              <Meta label="Created" value={new Date(record.createdAt).toLocaleDateString()} />
+              <Meta label="Sponsor attribution" value={record.sponsorName ?? 'None yet'} />
+            </dl>
+            {record.message ? (
+              <p className="mt-5 rounded-md border border-line bg-paper px-4 py-3 font-display text-[17px] italic text-ink-soft">
+                “{record.message}”
+              </p>
+            ) : null}
+            <p className="mt-5 text-[13px] text-ink-muted">
+              Simulated fundraising only — no real funds are raised by this card.
+            </p>
+            <div className="mt-6 flex flex-wrap gap-3">
+              <ButtonLink to={ROUTES.score}>Score a photo to create your own</ButtonLink>
               <ButtonLink to={ROUTES.ledger} variant="secondary">
                 Open the ledger
               </ButtonLink>
             </div>
-          }
-        />
+          </section>
+        ) : (
+          <EmptyState
+            icon={<ShieldQuestion className="h-5 w-5" aria-hidden />}
+            title={recordFailed ? 'Share card not found' : 'Looking up the card…'}
+            body={
+              recordFailed
+                ? `No demonstration card with the identifier “${shareId}” exists yet. Cards are stored on the device that created them; their metadata is only recorded once the backend has seen them.`
+                : 'Checking whether this card exists in the backend record…'
+            }
+            action={
+              recordFailed ? (
+                <div className="flex flex-wrap items-center justify-center gap-3">
+                  <ButtonLink to={ROUTES.score}>Score a photo to create one</ButtonLink>
+                  <ButtonLink to={ROUTES.ledger} variant="secondary">
+                    Open the ledger
+                  </ButtonLink>
+                </div>
+              ) : undefined
+            }
+          />
+        )}
       </div>
     )
   }
@@ -267,7 +356,22 @@ export default function SharePage() {
             <p className="mt-3 text-xs text-ink-faint">Ledger status flow: pending → simulated · payer “Photo owner (visitor)”.</p>
           </section>
 
-          <section aria-labelledby="sponsor" className="rounded-lg border border-line bg-paper p-5">
+          <section aria-labelledby="confirmation" className="rounded-lg border border-line bg-paper p-5">
+            <div className="flex items-center justify-between gap-3">
+              <h2 id="confirmation" className="font-display text-lg text-ink">Share confirmations</h2>
+              <Badge tone="muted">{serverRecord?.confirmationCount ?? 0} simulated</Badge>
+            </div>
+            <p className="mt-2 text-sm leading-relaxed text-ink-muted">
+              {serverRecord?.sponsorName
+                ? `Sponsor attribution recorded: ${serverRecord.sponsorName} (demonstration sponsor).`
+                : 'No sponsor attribution recorded yet — simulated sponsor shares link themselves to this card.'}
+            </p>
+            <p className="mt-2 text-xs text-ink-faint">
+              Every simulated boost or sponsor share created from this card increments the confirmation count in the backend record.
+            </p>
+          </section>
+
+          <section aria-labelledby="sponsor" className="rounded-lg border line bg-paper p-5">
             <div className="flex items-center justify-between gap-3">
               <h2 id="sponsor" className="font-display text-lg text-ink">Simulate a sponsor-backed share</h2>
               <Badge tone="warn">Simulated</Badge>

@@ -29,7 +29,8 @@ Every simulated action lands here: amount (marked *simulated*), destination, pay
 
 ### 4. Shelter desk (`/shelter`)
 - Overview, the weekly **featured animal** (exactly one at a time — use *Set as featured*), the transparent animal and shelter rankings with each component's weight, per-shelter fundraising history, recent events and the sponsor budget.
-- All rankings are labelled demonstration results until the prioritization model connects.
+- **Animal records**: *Add animal* opens the editor (name, species, age in months, shelter, need score, fundability demo value, optional breed/bio). Every row also has an *Edit* button. Validation errors show inline and the dialog stays open; writes go through the same service layer in both offline (local) and connected (backend) modes. New records use a shared placeholder portrait — there is no photo upload.
+- All rankings are labelled demonstration results until the prioritization model connects. `fundabilityDemo` is an engagement proxy you type in for the demonstration — never a real adoptability prediction.
 
 ### 5. Trust but verify (`/about`)
 The methodology page documents what is real (on-device measurements), what is estimated (fundability score), what is simulated (all money), what is fictional (shelters/animals), and what is missing (trained model, payments, notebook link) — including the published scoring weights and the abuse-control limits.

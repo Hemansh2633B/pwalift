@@ -1,5 +1,6 @@
 import { loadServerConfig } from './config'
-import { createApp } from './app'
+import { createApp, syncModelMetadataFromManifest } from './app'
+import { logger } from './logger'
 
 /**
  * Pawlift API server entrypoint.
@@ -18,12 +19,14 @@ function main(): void {
     corsOrigin: cfg.corsOrigin,
   })
 
+  syncModelMetadataFromManifest(db)
+
   app.listen(cfg.port, () => {
-    console.log(`[pawlift] API + SPA listening on http://0.0.0.0:${cfg.port} (db: ${cfg.dbPath})`)
+    logger.info('pawlift api + spa listening', { port: cfg.port, db: cfg.dbPath })
   })
 
   const shutdown = (): void => {
-    console.log('[pawlift] shutting down')
+    logger.info('pawlift shutting down')
     db.close()
     process.exit(0)
   }

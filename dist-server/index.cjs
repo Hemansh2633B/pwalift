@@ -24146,7 +24146,8 @@ function loadServerConfig(env = process.env) {
     settleTtlMs: intEnv("SETTLE_TTL_MS", 2500),
     allowDemoReset: env.ALLOW_DEMO_RESET !== "false",
     corsOrigin: env.CORS_ORIGIN ?? null,
-    distDir: env.DIST_DIR === "" ? null : env.DIST_DIR ?? import_node_path.default.resolve(process.cwd(), "dist")
+    distDir: env.DIST_DIR === "" ? null : env.DIST_DIR ?? import_node_path.default.resolve(process.cwd(), "dist"),
+    adminToken: env.ADMIN_TOKEN && env.ADMIN_TOKEN.length >= 16 ? env.ADMIN_TOKEN : null
   };
 }
 var RATE_LIMITS = {
@@ -24156,6 +24157,8 @@ var RATE_LIMITS = {
   "sponsor-share": 10,
   "score-event": 30,
   "campaign-featured": 10,
+  "animal-write": 15,
+  "share-card": 20,
   "demo-reset": 3
 };
 var BOOST_AMOUNTS_USD = [2, 5, 10];
@@ -24164,10 +24167,11 @@ var SPONSOR_SHARE_USD = 5;
 // server/app.ts
 var import_express = __toESM(require_express2(), 1);
 var import_node_path3 = __toESM(require("node:path"), 1);
-var import_node_crypto = require("node:crypto");
+var import_node_crypto2 = require("node:crypto");
+var import_node_fs2 = require("node:fs");
 
 // src/config/appConfig.ts
-var APP_VERSION = "0.1.0-phase1";
+var APP_VERSION = "0.2.0-phase2";
 var FILE_LIMITS = {
   /** Hard upload limit: 8 MB. */
   maxBytes: 8 * 1024 * 1024,
@@ -24180,6 +24184,7 @@ var FILE_LIMITS = {
 var import_node_sqlite = require("node:sqlite");
 var import_node_fs = require("node:fs");
 var import_node_path2 = __toESM(require("node:path"), 1);
+var import_node_crypto = require("node:crypto");
 
 // shared/demo-fixtures.json
 var demo_fixtures_default = {
@@ -24323,10 +24328,12 @@ var demo_fixtures_default = {
   }
 };
 
-// server/db.ts
-var SCHEMA_VERSION = 1;
+// server/migrations.ts
 var MIGRATIONS = [
-  `
+  {
+    version: 1,
+    name: "core-schema",
+    sql: `
   CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -24349,8 +24356,8 @@ var MIGRATIONS = [
     breed_label TEXT NOT NULL DEFAULT '',
     age_months INTEGER NOT NULL,
     age_label TEXT NOT NULL,
-    photo TEXT NOT NULL,
-    photo_alt TEXT NOT NULL,
+    photo TEXT NOT NULL DEFAULT '',
+    photo_alt TEXT NOT NULL DEFAULT '',
     bio TEXT NOT NULL DEFAULT '',
     need_score INTEGER NOT NULL CHECK (need_score BETWEEN 0 AND 100),
     fundability_demo INTEGER NOT NULL CHECK (fundability_demo BETWEEN 0 AND 100),
@@ -24413,7 +24420,66 @@ var MIGRATIONS = [
     PRIMARY KEY (device_id, action, at_ms)
   ) WITHOUT ROWID;
   `
+  },
+  {
+    version: 2,
+    name: "share-cards-model-metadata-security-events",
+    sql: `
+  CREATE TABLE IF NOT EXISTS share_cards (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    device_id TEXT NOT NULL REFERENCES devices(id),
+    animal_id TEXT REFERENCES animals(id),
+    shelter_id TEXT REFERENCES shelters(id),
+    score REAL,
+    score_is_demonstration INTEGER NOT NULL DEFAULT 1,
+    message TEXT NOT NULL DEFAULT '',
+    sponsor_id TEXT REFERENCES sponsors(id),
+    confirmation_count INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS idx_share_cards_device ON share_cards (device_id, created_at DESC);
+  CREATE TABLE IF NOT EXISTS model_metadata (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    name TEXT,
+    version TEXT,
+    sha256 TEXT,
+    input_summary TEXT,
+    connected INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS security_events (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK (decision IN ('allow','throttle','reject')),
+    detail TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_security_events_device ON security_events (device_id, created_at DESC);
+  ALTER TABLE fundraising_actions ADD COLUMN score_event_id TEXT REFERENCES score_events(id);
+  `
+  }
 ];
+
+// server/logger.ts
+var LEVEL_ORDER = { debug: 10, info: 20, warn: 30, error: 40 };
+var configured = process.env.LOG_LEVEL ?? "info";
+var threshold = LEVEL_ORDER[configured] ?? LEVEL_ORDER.info;
+function emit(level, msg, fields = {}) {
+  if (LEVEL_ORDER[level] < threshold) return;
+  const line = JSON.stringify({ ts: (/* @__PURE__ */ new Date()).toISOString(), level, msg, ...fields });
+  if (level === "error") console.error(line);
+  else if (level === "warn") console.warn(line);
+  else console.log(line);
+}
+var logger = {
+  debug: (msg, fields) => emit("debug", msg, fields),
+  info: (msg, fields) => emit("info", msg, fields),
+  warn: (msg, fields) => emit("warn", msg, fields),
+  error: (msg, fields) => emit("error", msg, fields)
+};
+
+// server/db.ts
 var SIMULATION_NOTE = "Simulated demonstration action \u2014 not real money.";
 var PawliftDb = class {
   db;
@@ -24425,10 +24491,38 @@ var PawliftDb = class {
     this.db = new import_node_sqlite.DatabaseSync(dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
-    for (const migration of MIGRATIONS) this.db.exec(migration);
-    this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run("schema_version", String(SCHEMA_VERSION));
+    this.runMigrations();
     this.seedIfEmpty();
     this.seededAt = (/* @__PURE__ */ new Date()).toISOString();
+  }
+  /** Applies pending migrations in order, once each, inside transactions. */
+  runMigrations() {
+    this.db.exec("CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);");
+    const applied = new Set(
+      this.db.prepare("SELECT version FROM migrations").all().map((r) => r.version)
+    );
+    for (const migration of MIGRATIONS) {
+      if (applied.has(migration.version)) continue;
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        this.db.exec(migration.sql);
+        this.db.prepare("INSERT INTO migrations (version, name, applied_at) VALUES (?, ?, ?)").run(migration.version, migration.name, (/* @__PURE__ */ new Date()).toISOString());
+        this.db.exec("COMMIT");
+        logger.info("migration applied", { version: migration.version, name: migration.name });
+      } catch (err) {
+        this.db.exec("ROLLBACK");
+        logger.error("migration failed", { version: migration.version, name: migration.name, err: String(err) });
+        throw err;
+      }
+    }
+    this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run("schema_version", String(MIGRATIONS[MIGRATIONS.length - 1].version));
+  }
+  schemaVersion() {
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = ?").get("schema_version");
+    return row ? Number.parseInt(row.value, 10) : 0;
+  }
+  appliedMigrations() {
+    return this.db.prepare("SELECT version, name FROM migrations ORDER BY version").all();
   }
   seedIfEmpty() {
     const shelterCount = this.db.prepare("SELECT COUNT(*) AS n FROM shelters").get().n;
@@ -24463,6 +24557,7 @@ var PawliftDb = class {
     const sponsor = demo_fixtures_default.sponsor;
     this.db.prepare("INSERT INTO sponsors (id, name, kind, disclosure, budget_start_usd, budget_remaining_usd) VALUES (?, ?, ?, ?, ?, ?)").run(sponsor.id, sponsor.name, sponsor.kind, sponsor.disclosure, sponsor.budgetStartUsd, sponsor.budgetRemainingUsd);
     this.db.prepare("INSERT OR IGNORE INTO campaign (id, featured_animal_id, featured_since) VALUES (1, NULL, NULL)").run();
+    this.db.prepare("INSERT OR IGNORE INTO model_metadata (id, connected, updated_at) VALUES (1, 0, ?)").run((/* @__PURE__ */ new Date()).toISOString());
   }
   // ------------------------------------------------------------------ reads
   getShelters() {
@@ -24474,8 +24569,14 @@ var PawliftDb = class {
     }
     return this.db.prepare("SELECT * FROM animals ORDER BY name").all();
   }
+  getAnimal(id) {
+    return this.db.prepare("SELECT * FROM animals WHERE id = ?").get(id);
+  }
   getSponsor() {
     return this.db.prepare("SELECT * FROM sponsors LIMIT 1").get();
+  }
+  getSponsors() {
+    return this.db.prepare("SELECT * FROM sponsors ORDER BY name").all();
   }
   getCampaign() {
     return this.db.prepare("SELECT featured_animal_id, featured_since FROM campaign WHERE id = 1").get();
@@ -24495,6 +24596,29 @@ var PawliftDb = class {
   shelterExists(id) {
     return Boolean(this.db.prepare("SELECT 1 FROM shelters WHERE id = ?").get(id));
   }
+  getScoreEvent(id) {
+    return this.db.prepare("SELECT * FROM score_events WHERE id = ?").get(id);
+  }
+  getShareCard(id) {
+    return this.db.prepare("SELECT * FROM share_cards WHERE id = ?").get(id);
+  }
+  getSecurityEvents(limit = 100) {
+    return this.db.prepare("SELECT * FROM security_events ORDER BY created_at DESC LIMIT ?").all(limit);
+  }
+  getModelMetadata() {
+    const row = this.db.prepare("SELECT * FROM model_metadata WHERE id = 1").get();
+    if (!row) {
+      return { connected: false, name: null, version: null, sha256: null, inputSummary: null, updatedAt: (/* @__PURE__ */ new Date(0)).toISOString() };
+    }
+    return {
+      connected: row.connected === 1,
+      name: row.name,
+      version: row.version,
+      sha256: row.sha256,
+      inputSummary: row.input_summary,
+      updatedAt: row.updated_at
+    };
+  }
   // ---------------------------------------------------------------- devices
   upsertDevice(id, nowIso) {
     this.db.prepare(
@@ -24502,12 +24626,79 @@ var PawliftDb = class {
          ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen`
     ).run(id, nowIso, nowIso);
   }
-  // ---------------------------------------------------------------- writes
+  // ---------------------------------------------------------------- animals
+  insertAnimal(row) {
+    this.db.prepare(
+      `INSERT INTO animals (id, shelter_id, name, species, breed_label, age_months, age_label, photo, photo_alt, bio, need_score, fundability_demo, intake_date, demonstration_only)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+    ).run(
+      row.id,
+      row.shelter_id,
+      row.name,
+      row.species,
+      row.breed_label,
+      row.age_months,
+      row.age_label,
+      row.photo,
+      row.photo_alt,
+      row.bio,
+      row.need_score,
+      row.fundability_demo,
+      row.intake_date
+    );
+    return row;
+  }
+  /** Partial animal update; only the provided columns change. */
+  updateAnimal(id, fields) {
+    const map = {
+      name: "name",
+      breed_label: "breed_label",
+      bio: "bio",
+      age_months: "age_months",
+      age_label: "age_label",
+      need_score: "need_score",
+      fundability_demo: "fundability_demo",
+      shelter_id: "shelter_id"
+    };
+    const sets = Object.keys(fields).filter((k) => map[k] !== void 0).map((k) => `${map[k]} = ?`);
+    if (sets.length === 0) return this.getAnimal(id);
+    this.db.prepare(`UPDATE animals SET ${sets.join(", ")} WHERE id = ?`).run(...Object.values(fields).filter((v) => v !== void 0), id);
+    return this.getAnimal(id);
+  }
+  // ------------------------------------------------------------ share cards
+  upsertShareCard(input) {
+    const existing = this.getShareCard(input.id);
+    if (existing) {
+      if (existing.device_id !== input.deviceId) {
+        return { card: existing, outcome: "conflict" };
+      }
+      this.db.prepare(
+        `UPDATE share_cards SET animal_id = ?, shelter_id = ?, score = ?, score_is_demonstration = ?, message = ? WHERE id = ?`
+      ).run(input.animalId, input.shelterId, input.score, input.scoreIsDemonstration ? 1 : 0, input.message, input.id);
+      return { card: this.getShareCard(input.id), outcome: "updated" };
+    }
+    this.db.prepare(
+      `INSERT INTO share_cards (id, created_at, device_id, animal_id, shelter_id, score, score_is_demonstration, message, sponsor_id, confirmation_count)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)`
+    ).run(input.id, input.createdAt, input.deviceId, input.animalId, input.shelterId, input.score, input.scoreIsDemonstration ? 1 : 0, input.message);
+    return { card: this.getShareCard(input.id), outcome: "created" };
+  }
+  /** One confirmation per simulated action referencing the card. */
+  confirmShareCard(id) {
+    const card = this.getShareCard(id);
+    if (!card) return null;
+    this.db.prepare("UPDATE share_cards SET confirmation_count = confirmation_count + 1 WHERE id = ?").run(id);
+    return this.getShareCard(id).confirmation_count;
+  }
+  setShareCardSponsor(id, sponsorId) {
+    this.db.prepare("UPDATE share_cards SET sponsor_id = ? WHERE id = ?").run(sponsorId, id);
+  }
+  // ---------------------------------------------------------------- actions
   insertAction(entry) {
     this.db.prepare(
       `INSERT INTO fundraising_actions
-         (id, created_at, resolved_at, type, status, amount_usd, destination_kind, shelter_id, animal_id, share_card_id, sponsor_id, payer_label, rejection_reason, note, device_id, idempotency_key)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, created_at, resolved_at, type, status, amount_usd, destination_kind, shelter_id, animal_id, share_card_id, sponsor_id, payer_label, rejection_reason, note, device_id, idempotency_key, score_event_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       entry.id,
       entry.created_at,
@@ -24524,7 +24715,8 @@ var PawliftDb = class {
       entry.rejection_reason,
       entry.note,
       entry.device_id,
-      entry.idempotency_key
+      entry.idempotency_key,
+      entry.score_event_id
     );
     return entry;
   }
@@ -24562,8 +24754,13 @@ var PawliftDb = class {
         rejection_reason: rejectionReason,
         note: SIMULATION_NOTE,
         device_id: input.deviceId,
-        idempotency_key: input.idempotencyKey
+        idempotency_key: input.idempotencyKey,
+        score_event_id: input.scoreEventId
       });
+      if (input.shareCardId && status === "pending") {
+        this.confirmShareCard(input.shareCardId);
+        this.setShareCardSponsor(input.shareCardId, input.sponsorId);
+      }
       this.db.exec("COMMIT");
       return entry;
     } catch (err) {
@@ -24596,14 +24793,28 @@ var PawliftDb = class {
   setFeaturedAnimal(animalId, sinceIso) {
     this.db.prepare("UPDATE campaign SET featured_animal_id = ?, featured_since = ? WHERE id = 1").run(animalId, sinceIso);
   }
+  // ------------------------------------------------------------ score events
   insertScoreEvent(input) {
     this.db.prepare(
       "INSERT INTO score_events (id, created_at, device_id, score, source, engine, duration_ms, phash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     ).run(input.id, input.createdAt, input.deviceId, input.score, input.source, input.engine, input.durationMs, input.phash);
+    return this.getScoreEvent(input.id);
   }
   recentPhashes(deviceId, sinceMs, limit = 10) {
     const rows = this.db.prepare("SELECT phash FROM score_events WHERE device_id = ? AND phash IS NOT NULL AND created_at >= ? ORDER BY created_at DESC LIMIT ?").all(deviceId, new Date(sinceMs).toISOString(), limit);
     return rows.map((r) => r.phash);
+  }
+  // ---------------------------------------------------------- security events
+  logSecurityEvent(input) {
+    this.db.prepare("INSERT INTO security_events (id, created_at, device_id, kind, decision, detail) VALUES (?, ?, ?, ?, ?, ?)").run(`sec_${(0, import_node_crypto.randomUUID)()}`, (/* @__PURE__ */ new Date()).toISOString(), input.deviceId, input.kind, input.decision, input.detail ?? null);
+  }
+  // ------------------------------------------------------------ model metadata
+  setModelMetadata(input) {
+    this.db.prepare(
+      `INSERT INTO model_metadata (id, name, version, sha256, input_summary, connected, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, version = excluded.version, sha256 = excluded.sha256,
+           input_summary = excluded.input_summary, connected = excluded.connected, updated_at = excluded.updated_at`
+    ).run(input.name, input.version, input.sha256, input.inputSummary, input.connected ? 1 : 0, (/* @__PURE__ */ new Date()).toISOString());
   }
   /** Demo reset: wipes simulated activity, restores the seed budget. */
   resetDemoData() {
@@ -24611,6 +24822,7 @@ var PawliftDb = class {
     try {
       this.db.exec("DELETE FROM fundraising_actions;");
       this.db.exec("DELETE FROM score_events;");
+      this.db.exec("DELETE FROM security_events;");
       this.db.exec("DELETE FROM rate_limit_hits;");
       this.db.prepare("UPDATE sponsors SET budget_remaining_usd = budget_start_usd").run();
       this.db.prepare("UPDATE campaign SET featured_animal_id = NULL, featured_since = NULL WHERE id = 1").run();
@@ -24760,9 +24972,6 @@ function rankSheltersServer(input, now = Date.now()) {
   });
   return ranked;
 }
-function topRankedShelterId(input, now = Date.now()) {
-  return rankSheltersServer(input, now)[0]?.shelterId ?? null;
-}
 
 // server/app.ts
 var ApiError = class extends Error {
@@ -24777,6 +24986,8 @@ var ApiError = class extends Error {
   headers;
 };
 var DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+var SHARE_CARD_ID_PATTERN = /^PWL-[A-Z2-9]{6}$/;
+var SPECIES = ["dog", "cat", "rabbit"];
 function toClientEntry(row) {
   return {
     id: row.id,
@@ -24788,6 +24999,7 @@ function toClientEntry(row) {
     destination: row.destination_kind === "shelter" && row.shelter_id ? { kind: "shelter", shelterId: row.shelter_id } : { kind: "general-care" },
     animalId: row.animal_id,
     shareCardId: row.share_card_id,
+    scoreEventId: row.score_event_id,
     sponsorId: row.sponsor_id,
     payerLabel: row.payer_label,
     rejectionReason: row.rejection_reason,
@@ -24825,6 +25037,29 @@ function toClientSponsor(row) {
     budgetRemainingUsd: row.budget_remaining_usd
   };
 }
+function toClientShareCard(row) {
+  return {
+    id: row.id,
+    createdAt: row.created_at,
+    animalId: row.animal_id,
+    shelterId: row.shelter_id,
+    score: row.score,
+    scoreIsDemonstration: row.score_is_demonstration === 1,
+    message: row.message,
+    sponsorId: row.sponsor_id,
+    confirmationCount: row.confirmation_count,
+    /** Always false from the server: photographs never leave the owner's device. */
+    imageAvailable: false
+  };
+}
+function ageLabelFromMonths(months) {
+  if (months < 1) return "under 1 mo";
+  const years = Math.floor(months / 12);
+  const rest = months % 12;
+  if (years === 0) return `${months} mo`;
+  if (rest === 0) return `${years} yr`;
+  return `${years} yr ${rest} mo`;
+}
 function rankInput(db) {
   const campaign = db.getCampaign();
   return {
@@ -24855,10 +25090,18 @@ function validateDeviceId(headerValue) {
 }
 function optString(value, maxLen, field) {
   if (value === void 0 || value === null) return null;
-  if (typeof value !== "string" || value.length === 0 || value.length > maxLen) {
+  if (typeof value !== "string" || value.length > maxLen) {
     throw new ApiError(400, "invalid_field", `Field \u201C${field}\u201D must be a string of at most ${maxLen} characters.`);
   }
   return value;
+}
+function optScore(value, field) {
+  if (value === void 0 || value === null) return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0 || n > 100) {
+    throw new ApiError(400, "invalid_field", `Field \u201C${field}\u201D must be a number between 0 and 100.`);
+  }
+  return n;
 }
 var SPA_CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
 function createApp(options) {
@@ -24866,6 +25109,7 @@ function createApp(options) {
     settleTtlMs: options.settleTtlMs ?? loadServerConfig().settleTtlMs,
     allowDemoReset: options.allowDemoReset ?? loadServerConfig().allowDemoReset,
     corsOrigin: options.corsOrigin ?? null,
+    adminToken: options.adminToken ?? null,
     now: options.now ?? (() => Date.now())
   };
   const db = new PawliftDb(options.dbPath);
@@ -24873,13 +25117,27 @@ function createApp(options) {
   const app = (0, import_express.default)();
   app.disable("x-powered-by");
   app.use(import_express.default.json({ limit: "16kb" }));
+  app.use((req, res, next) => {
+    const start = process.hrtime.bigint();
+    res.on("finish", () => {
+      const ms = Number(process.hrtime.bigint() - start) / 1e6;
+      logger.info("http", {
+        method: req.method,
+        path: req.path,
+        status: res.statusCode,
+        ms: Math.round(ms * 10) / 10,
+        device: req.deviceId
+      });
+    });
+    next();
+  });
   app.use((_req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     if (cfg.corsOrigin) {
       res.setHeader("Access-Control-Allow-Origin", cfg.corsOrigin);
       res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Device-Id, Idempotency-Key");
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS");
     }
     next();
   });
@@ -24901,12 +25159,38 @@ function createApp(options) {
     return id;
   };
   const consume = (req, action) => {
-    const decision = limiter.consume(requireDevice(req), action);
+    const deviceId = requireDevice(req);
+    const decision = limiter.consume(deviceId, action);
     if (!decision.allowed) {
+      db.logSecurityEvent({
+        deviceId,
+        kind: `rate-limit:${action}`,
+        decision: "throttle",
+        detail: `retry-after ${decision.retryAfterSec}s`
+      });
       throw new ApiError(429, "rate_limited", `Too many ${action.replace("-", " ")} actions from this device. Try again in ${decision.retryAfterSec}s.`, {
         "Retry-After": String(decision.retryAfterSec)
       });
     }
+  };
+  const resolveDestination = (shelterTarget) => {
+    if (shelterTarget === void 0 || shelterTarget === "transparent") {
+      const rankedAll = rankSheltersServer(rankInput(db), cfg.now());
+      const top = rankedAll[0];
+      return {
+        destination: top ? { kind: "shelter", shelterId: top.shelterId } : { kind: "general-care", shelterId: null },
+        ranked: top ? { shelterId: top.shelterId, rank: top.rank, score: top.score } : null
+      };
+    }
+    if (typeof shelterTarget === "string" && db.shelterExists(shelterTarget)) {
+      const rankedAll = rankSheltersServer(rankInput(db), cfg.now());
+      const match = rankedAll.find((r) => r.shelterId === shelterTarget);
+      return {
+        destination: { kind: "shelter", shelterId: shelterTarget },
+        ranked: match ? { shelterId: match.shelterId, rank: match.rank, score: match.score } : null
+      };
+    }
+    throw new ApiError(404, "unknown_shelter", `No shelter with id \u201C${String(shelterTarget)}\u201D.`);
   };
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true, version: APP_VERSION, uptimeSec: Math.round(process.uptime()) });
@@ -24921,6 +25205,87 @@ function createApp(options) {
     }
     res.json({ animals: db.getAnimals(shelter ?? void 0).map(toClientAnimal) });
   });
+  app.get("/api/animals/:id", (req, res) => {
+    const id = optString(req.params.id, 64, "id");
+    const animal = id ? db.getAnimal(id) : void 0;
+    if (!animal) throw new ApiError(404, "unknown_animal", `No animal with id \u201C${id}\u201D.`);
+    res.json({ animal: toClientAnimal(animal) });
+  });
+  app.post("/api/animals", (req, res) => {
+    consume(req, "animal-write");
+    const body = req.body;
+    const name = optString(body.name, 60, "name");
+    if (!name) throw new ApiError(400, "invalid_field", "Field \u201Cname\u201D is required.");
+    const species = body.species;
+    if (typeof species !== "string" || !SPECIES.includes(species)) {
+      throw new ApiError(400, "invalid_field", `Field \u201Cspecies\u201D must be one of ${SPECIES.join(", ")}.`);
+    }
+    const ageMonths = Number(body.ageMonths);
+    if (!Number.isFinite(ageMonths) || ageMonths < 0 || ageMonths > 480) {
+      throw new ApiError(400, "invalid_field", "Field \u201CageMonths\u201D must be a number between 0 and 480.");
+    }
+    const needScore = optScore(body.needScore, "needScore");
+    const fundabilityDemo = optScore(body.fundabilityDemo, "fundabilityDemo");
+    if (needScore === null || fundabilityDemo === null) {
+      throw new ApiError(400, "invalid_field", "Fields \u201CneedScore\u201D and \u201CfundabilityDemo\u201D are required.");
+    }
+    const shelterId = optString(body.shelterId, 64, "shelterId");
+    if (!shelterId || !db.shelterExists(shelterId)) {
+      throw new ApiError(404, "unknown_shelter", "Field \u201CshelterId\u201D must reference a known shelter.");
+    }
+    const breedLabel = optString(body.breedLabel, 60, "breedLabel") ?? "";
+    const bio = optString(body.bio, 400, "bio") ?? "";
+    const row = db.insertAnimal({
+      id: `ani_${(0, import_node_crypto2.randomUUID)().slice(0, 12)}`,
+      shelter_id: shelterId,
+      name,
+      species,
+      breed_label: breedLabel,
+      age_months: Math.round(ageMonths),
+      age_label: ageLabelFromMonths(Math.round(ageMonths)),
+      photo: `/images/animal-placeholder.svg`,
+      photo_alt: `Demonstration animal ${name}`,
+      bio,
+      need_score: Math.round(needScore),
+      fundability_demo: Math.round(fundabilityDemo),
+      intake_date: new Date(cfg.now()).toISOString().slice(0, 10)
+    });
+    logger.info("animal created", { animalId: row.id, device: requireDevice(req) });
+    res.status(201).json({ animal: toClientAnimal(row) });
+  });
+  app.patch("/api/animals/:id", (req, res) => {
+    consume(req, "animal-write");
+    const id = optString(req.params.id, 64, "id");
+    if (!id || !db.animalExists(id)) throw new ApiError(404, "unknown_animal", `No animal with id \u201C${id}\u201D.`);
+    const body = req.body;
+    const fields = {};
+    if (body.name !== void 0) {
+      const name = optString(body.name, 60, "name");
+      if (!name) throw new ApiError(400, "invalid_field", "Field \u201Cname\u201D must be a non-empty string.");
+      fields.name = name;
+    }
+    if (body.breedLabel !== void 0) fields.breed_label = optString(body.breedLabel, 60, "breedLabel") ?? void 0;
+    if (body.bio !== void 0) fields.bio = optString(body.bio, 400, "bio") ?? void 0;
+    if (body.ageMonths !== void 0) {
+      const n = Number(body.ageMonths);
+      if (!Number.isFinite(n) || n < 0 || n > 480) throw new ApiError(400, "invalid_field", "Field \u201CageMonths\u201D must be between 0 and 480.");
+      fields.age_months = Math.round(n);
+      fields.age_label = ageLabelFromMonths(Math.round(n));
+    }
+    if (body.needScore !== void 0) fields.need_score = optScore(body.needScore, "needScore") ?? void 0;
+    if (body.fundabilityDemo !== void 0) fields.fundability_demo = optScore(body.fundabilityDemo, "fundabilityDemo") ?? void 0;
+    if (body.shelterId !== void 0) {
+      const shelterId = optString(body.shelterId, 64, "shelterId");
+      if (!shelterId || !db.shelterExists(shelterId)) throw new ApiError(404, "unknown_shelter", "Field \u201CshelterId\u201D must reference a known shelter.");
+      fields.shelter_id = shelterId;
+    }
+    const updated = db.updateAnimal(id, fields);
+    if (!updated) throw new ApiError(404, "unknown_animal", `No animal with id \u201C${id}\u201D.`);
+    res.json({ animal: toClientAnimal(updated) });
+  });
+  app.get("/api/sponsors", (_req, res) => {
+    res.json({ sponsors: db.getSponsors().map(toClientSponsor) });
+  });
   app.get("/api/bootstrap", (_req, res) => {
     db.settleStale(cfg.now(), cfg.settleTtlMs);
     const campaign = db.getCampaign();
@@ -24932,7 +25297,8 @@ function createApp(options) {
       campaign: { featuredAnimalId: campaign.featured_animal_id, featuredSince: campaign.featured_since },
       ledger: db.getActions(200).map(toClientEntry),
       rateLimits: RATE_LIMITS,
-      ranking: rankSheltersServer(rankInput(db), cfg.now())
+      ranking: rankSheltersServer(rankInput(db), cfg.now()),
+      model: db.getModelMetadata()
     });
   });
   app.get("/api/ledger", (req, res) => {
@@ -24950,10 +25316,7 @@ function createApp(options) {
     const deviceId = requireDevice(req);
     consume(req, "score-event");
     const body = req.body;
-    const score = body.score === null || body.score === void 0 ? null : Number(body.score);
-    if (score !== null && (!Number.isFinite(score) || score < 0 || score > 100)) {
-      throw new ApiError(400, "invalid_field", "Field \u201Cscore\u201D must be a number between 0 and 100, or null.");
-    }
+    const score = body.score === null || body.score === void 0 ? null : optScore(body.score, "score");
     const source = optString(body.source, 40, "source");
     if (!source) throw new ApiError(400, "invalid_field", "Field \u201Csource\u201D is required.");
     const engine = optString(body.engine, 60, "engine");
@@ -24971,8 +25334,8 @@ function createApp(options) {
       const since = cfg.now() - RATE_LIMITS.windowMs;
       duplicate = evaluatePhash(phash, db.recentPhashes(deviceId, since));
     }
-    db.insertScoreEvent({
-      id: `sce_${(0, import_node_crypto.randomUUID)()}`,
+    const event = db.insertScoreEvent({
+      id: `sce_${(0, import_node_crypto2.randomUUID)()}`,
       createdAt: new Date(cfg.now()).toISOString(),
       deviceId,
       score,
@@ -24981,7 +25344,20 @@ function createApp(options) {
       durationMs,
       phash
     });
-    res.status(201).json({ accepted: true, duplicateSuspected: duplicate?.duplicateSuspected ?? false, nearestDistance: duplicate?.nearestDistance ?? null });
+    if (duplicate?.duplicateSuspected) {
+      db.logSecurityEvent({
+        deviceId,
+        kind: "duplicate-phash",
+        decision: "reject",
+        detail: `score event ${event.id} flagged (distance ${duplicate.nearestDistance})`
+      });
+    }
+    res.status(201).json({
+      id: event.id,
+      accepted: true,
+      duplicateSuspected: duplicate?.duplicateSuspected ?? false,
+      nearestDistance: duplicate?.nearestDistance ?? null
+    });
   });
   app.post("/api/actions/boost", (req, res) => {
     const deviceId = requireDevice(req);
@@ -24990,6 +25366,7 @@ function createApp(options) {
     if (idempotencyKey) {
       const existing = db.findActionByIdempotencyKey(idempotencyKey);
       if (existing) {
+        db.logSecurityEvent({ deviceId, kind: "duplicate-action", decision: "allow", detail: `idempotent replay of ${existing.id}` });
         res.json({ entry: toClientEntry(existing), replayed: true });
         return;
       }
@@ -25002,24 +25379,18 @@ function createApp(options) {
     const animalId = optString(body.animalId, 64, "animalId");
     if (animalId && !db.animalExists(animalId)) throw new ApiError(404, "unknown_animal", `No animal with id \u201C${animalId}\u201D.`);
     const shareCardId = optString(body.shareCardId, 24, "shareCardId");
-    const shelterTarget = body.shelterId === void 0 ? "transparent" : body.shelterId;
-    let destination;
-    let ranked = null;
-    if (shelterTarget === "transparent") {
-      const rankedAll = rankSheltersServer(rankInput(db), cfg.now());
-      const top = rankedAll[0];
-      destination = top ? { kind: "shelter", shelterId: top.shelterId } : { kind: "general-care", shelterId: null };
-      if (top) ranked = { shelterId: top.shelterId, rank: top.rank, score: top.score };
-    } else if (typeof shelterTarget === "string" && db.shelterExists(shelterTarget)) {
-      destination = { kind: "shelter", shelterId: shelterTarget };
-      const rankedAll = rankSheltersServer(rankInput(db), cfg.now());
-      const match = rankedAll.find((r) => r.shelterId === shelterTarget);
-      if (match) ranked = { shelterId: match.shelterId, rank: match.rank, score: match.score };
-    } else {
-      throw new ApiError(404, "unknown_shelter", `No shelter with id \u201C${String(shelterTarget)}\u201D.`);
+    if (shareCardId && !db.getShareCard(shareCardId)) {
+      throw new ApiError(404, "unknown_share_card", `No share card with id \u201C${shareCardId}\u201D.`);
     }
+    const scoreEventId = optString(body.scoreEventId, 64, "scoreEventId");
+    if (scoreEventId) {
+      const event = db.getScoreEvent(scoreEventId);
+      if (!event) throw new ApiError(404, "unknown_score_event", "Field \u201CscoreEventId\u201D does not reference a known score event.");
+      if (event.device_id !== deviceId) throw new ApiError(403, "not_owner", "Score events belong to the device that created them.");
+    }
+    const { destination, ranked } = resolveDestination(body.shelterId);
     const entry = db.insertAction({
-      id: `act_${(0, import_node_crypto.randomUUID)()}`,
+      id: `act_${(0, import_node_crypto2.randomUUID)()}`,
       created_at: new Date(cfg.now()).toISOString(),
       resolved_at: null,
       type: "owner-boost",
@@ -25034,8 +25405,13 @@ function createApp(options) {
       rejection_reason: null,
       note: "Simulated demonstration action \u2014 not real money.",
       device_id: deviceId,
-      idempotency_key: idempotencyKey
+      idempotency_key: idempotencyKey,
+      score_event_id: scoreEventId
     });
+    if (shareCardId) {
+      db.confirmShareCard(shareCardId);
+    }
+    db.logSecurityEvent({ deviceId, kind: "owner-boost", decision: "allow", detail: entry.id });
     res.status(201).json({ entry: toClientEntry(entry), rankedShelter: ranked, replayed: false });
   });
   app.post("/api/actions/share", (req, res) => {
@@ -25045,6 +25421,7 @@ function createApp(options) {
     if (idempotencyKey) {
       const existing = db.findActionByIdempotencyKey(idempotencyKey);
       if (existing) {
+        db.logSecurityEvent({ deviceId, kind: "duplicate-action", decision: "allow", detail: `idempotent replay of ${existing.id}` });
         res.json({ entry: toClientEntry(existing), replayed: true });
         return;
       }
@@ -25053,19 +25430,54 @@ function createApp(options) {
     const animalId = optString(body.animalId, 64, "animalId");
     if (animalId && !db.animalExists(animalId)) throw new ApiError(404, "unknown_animal", `No animal with id \u201C${animalId}\u201D.`);
     const shareCardId = optString(body.shareCardId, 24, "shareCardId");
-    const shelterTarget = body.shelterId === void 0 ? "transparent" : body.shelterId;
-    let destination;
-    if (shelterTarget === "transparent") {
-      const top = topRankedShelterId(rankInput(db), cfg.now());
-      destination = top ? { kind: "shelter", shelterId: top } : { kind: "general-care", shelterId: null };
-    } else if (typeof shelterTarget === "string" && db.shelterExists(shelterTarget)) {
-      destination = { kind: "shelter", shelterId: shelterTarget };
-    } else {
-      throw new ApiError(404, "unknown_shelter", `No shelter with id \u201C${String(shelterTarget)}\u201D.`);
+    if (shareCardId && !db.getShareCard(shareCardId)) {
+      throw new ApiError(404, "unknown_share_card", `No share card with id \u201C${shareCardId}\u201D.`);
     }
+    const scoreEventId = optString(body.scoreEventId, 64, "scoreEventId");
+    let scoreEvent = null;
+    if (scoreEventId) {
+      scoreEvent = db.getScoreEvent(scoreEventId) ?? null;
+      if (!scoreEvent) throw new ApiError(404, "unknown_score_event", "Field \u201CscoreEventId\u201D does not reference a known score event.");
+      if (scoreEvent.device_id !== deviceId) throw new ApiError(403, "not_owner", "Score events belong to the device that created them.");
+    }
+    if (scoreEvent?.phash) {
+      const since = cfg.now() - RATE_LIMITS.windowMs;
+      const verdict = evaluatePhash(scoreEvent.phash, db.recentPhashes(deviceId, since));
+      if (verdict.duplicateSuspected) {
+        const { destination: destination2 } = resolveDestination(body.shelterId);
+        const sponsor2 = db.getSponsor();
+        const entry2 = db.insertAction({
+          id: `act_${(0, import_node_crypto2.randomUUID)()}`,
+          created_at: new Date(cfg.now()).toISOString(),
+          resolved_at: new Date(cfg.now()).toISOString(),
+          type: "sponsor-share",
+          status: "rejected",
+          amount_usd: SPONSOR_SHARE_USD,
+          destination_kind: destination2.kind,
+          shelter_id: destination2.shelterId,
+          animal_id: animalId,
+          share_card_id: shareCardId,
+          sponsor_id: sponsor2.id,
+          payer_label: `${sponsor2.name} (demonstration sponsor)`,
+          rejection_reason: "Duplicate photo suspected \u2014 sponsor share declined by abuse controls.",
+          note: "Simulated demonstration action \u2014 not real money.",
+          device_id: deviceId,
+          idempotency_key: idempotencyKey,
+          score_event_id: scoreEvent.id
+        });
+        db.logSecurityEvent({ deviceId, kind: "duplicate-phash", decision: "reject", detail: `sponsor share ${entry2.id} declined` });
+        res.status(201).json({
+          entry: toClientEntry(entry2),
+          sponsor: { ...toClientSponsor(sponsor2), budgetRemainingUsd: db.getSponsor().budget_remaining_usd },
+          replayed: false
+        });
+        return;
+      }
+    }
+    const { destination } = resolveDestination(body.shelterId);
     const sponsor = db.getSponsor();
     const entry = db.createSponsorShareTxn({
-      id: `act_${(0, import_node_crypto.randomUUID)()}`,
+      id: `act_${(0, import_node_crypto2.randomUUID)()}`,
       createdAt: new Date(cfg.now()).toISOString(),
       amountUsd: SPONSOR_SHARE_USD,
       destination,
@@ -25074,8 +25486,10 @@ function createApp(options) {
       sponsorId: sponsor.id,
       sponsorName: sponsor.name,
       deviceId,
-      idempotencyKey
+      idempotencyKey,
+      scoreEventId
     });
+    db.logSecurityEvent({ deviceId, kind: "sponsor-share", decision: "allow", detail: `${entry.id} (${entry.status})` });
     res.status(201).json({
       entry: toClientEntry(entry),
       sponsor: { ...toClientSponsor(sponsor), budgetRemainingUsd: db.getSponsor().budget_remaining_usd },
@@ -25108,6 +25522,62 @@ function createApp(options) {
     db.setFeaturedAnimal(animalId, new Date(cfg.now()).toISOString());
     const campaign = db.getCampaign();
     res.json({ featuredAnimalId: campaign.featured_animal_id, featuredSince: campaign.featured_since });
+  });
+  app.post("/api/share-cards", (req, res) => {
+    consume(req, "share-card");
+    const deviceId = requireDevice(req);
+    const body = req.body;
+    const id = optString(body.id, 24, "id");
+    if (!id || !SHARE_CARD_ID_PATTERN.test(id)) {
+      throw new ApiError(400, "invalid_field", "Field \u201Cid\u201D must be a share-card identifier of the form PWL-XXXXXX.");
+    }
+    const animalId = optString(body.animalId, 64, "animalId");
+    if (animalId && !db.animalExists(animalId)) throw new ApiError(404, "unknown_animal", `No animal with id \u201C${animalId}\u201D.`);
+    const shelterId = optString(body.shelterId, 64, "shelterId");
+    if (shelterId && !db.shelterExists(shelterId)) throw new ApiError(404, "unknown_shelter", `No shelter with id \u201C${shelterId}\u201D.`);
+    const score = optScore(body.score, "score");
+    const scoreIsDemonstration = body.scoreIsDemonstration !== false;
+    const message = optString(body.message, 180, "message") ?? "";
+    const { card, outcome } = db.upsertShareCard({
+      id,
+      createdAt: new Date(cfg.now()).toISOString(),
+      deviceId,
+      animalId,
+      shelterId,
+      score,
+      scoreIsDemonstration,
+      message
+    });
+    if (outcome === "conflict") {
+      throw new ApiError(409, "share_card_conflict", `Share card ${id} already belongs to another device.`);
+    }
+    res.status(201).json({ card: toClientShareCard(card) });
+  });
+  app.get("/api/share-cards/:id", (req, res) => {
+    const id = optString(req.params.id, 24, "id");
+    const card = id ? db.getShareCard(id) : void 0;
+    if (!card) throw new ApiError(404, "unknown_share_card", `No share card with id \u201C${id}\u201D.`);
+    const sponsor = card.sponsor_id ? db.getSponsors().find((s) => s.id === card.sponsor_id) ?? null : null;
+    res.json({
+      card: { ...toClientShareCard(card), sponsorName: sponsor?.name ?? null }
+    });
+  });
+  app.get("/api/model", (_req, res) => {
+    res.json({ model: db.getModelMetadata() });
+  });
+  app.get("/api/admin/security-events", (req, res) => {
+    if (!cfg.adminToken) {
+      throw new ApiError(403, "admin_disabled", "Administrative visibility is disabled on this deployment (no ADMIN_TOKEN configured).");
+    }
+    const header = req.header("authorization") ?? "";
+    const presented = Buffer.from(header.replace(/^Bearer\s+/i, ""));
+    const expected = Buffer.from(cfg.adminToken);
+    if (presented.length !== expected.length || !(0, import_node_crypto2.timingSafeEqual)(presented, expected)) {
+      throw new ApiError(403, "admin_forbidden", "Invalid admin token.");
+    }
+    const limitRaw = Number.parseInt(String(req.query.limit ?? "100"), 10);
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), 500) : 100;
+    res.json({ events: db.getSecurityEvents(limit) });
   });
   app.post("/api/demo/reset", (req, res) => {
     if (!cfg.allowDemoReset) {
@@ -25145,10 +25615,30 @@ function createApp(options) {
       res.status(400).json({ error: { code: "invalid_json", message: "Request body is not valid JSON." } });
       return;
     }
-    console.error("[pawlift-api] unhandled error:", err);
+    logger.error("unhandled error", { err: String(err) });
     res.status(500).json({ error: { code: "internal", message: "Unexpected server error. Nothing was recorded." } });
   });
   return { app, db };
+}
+function syncModelMetadataFromManifest(db, cwd = process.cwd()) {
+  const manifestPath = import_node_path3.default.join(cwd, "public", "models", "manifest.json");
+  if (!(0, import_node_fs2.existsSync)(manifestPath)) return false;
+  try {
+    const raw = JSON.parse((0, import_node_fs2.readFileSync)(manifestPath, "utf8"));
+    const input = raw.input;
+    db.setModelMetadata({
+      connected: true,
+      name: typeof raw.version === "string" ? "Pawlift photo-fundability model (Pawpularity-based)" : null,
+      version: typeof raw.version === "string" ? raw.version : null,
+      sha256: typeof raw.sha256 === "string" ? raw.sha256 : null,
+      inputSummary: input ? `${input.width}\xD7${input.height}` : null
+    });
+    logger.info("model manifest synced", { version: String(raw.version ?? "") });
+    return true;
+  } catch (err) {
+    logger.warn("model manifest unreadable", { err: String(err) });
+    return false;
+  }
 }
 
 // server/index.ts
@@ -25161,11 +25651,12 @@ function main() {
     allowDemoReset: cfg.allowDemoReset,
     corsOrigin: cfg.corsOrigin
   });
+  syncModelMetadataFromManifest(db);
   app.listen(cfg.port, () => {
-    console.log(`[pawlift] API + SPA listening on http://0.0.0.0:${cfg.port} (db: ${cfg.dbPath})`);
+    logger.info("pawlift api + spa listening", { port: cfg.port, db: cfg.dbPath });
   });
   const shutdown = () => {
-    console.log("[pawlift] shutting down");
+    logger.info("pawlift shutting down");
     db.close();
     process.exit(0);
   };

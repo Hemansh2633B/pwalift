@@ -1,14 +1,22 @@
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import fixtures from '../shared/demo-fixtures.json'
+import { MIGRATIONS } from './migrations'
+import { logger } from './logger'
 
 /**
  * SQLite persistence for Pawlift (node:sqlite — no native dependencies).
  *
- * Schema documented in docs/DATABASE.md. The repository-style methods below are
- * the ONLY place SQL lives, so a Postgres migration later touches this file and
- * nothing else.
+ * Schema documented in docs/DATABASE.md and versioned in server/migrations.ts.
+ * The repository-style methods below are the ONLY place SQL lives, so a Postgres
+ * migration later touches this file and nothing else.
+ *
+ * The fundraising ledger is the `fundraising_actions` table itself — actions and
+ * ledger entries are one append-mostly, status-tracked entity (never two tables
+ * that could drift apart). Share-card *metadata* is stored server-side; the
+ * photo pixels stay on the owner's device by design (privacy).
  */
 
 export interface ShelterRow {
@@ -63,104 +71,46 @@ export interface ActionRow {
   note: string
   device_id: string
   idempotency_key: string | null
+  score_event_id: string | null
+}
+
+export interface ScoreEventRow {
+  id: string
+  created_at: string
+  device_id: string
+  score: number | null
+  source: string
+  engine: string | null
+  duration_ms: number | null
+  phash: string | null
+}
+
+export interface ShareCardRow {
+  id: string
+  created_at: string
+  device_id: string
+  animal_id: string | null
+  shelter_id: string | null
+  score: number | null
+  score_is_demonstration: number
+  message: string
+  sponsor_id: string | null
+  confirmation_count: number
+}
+
+export interface SecurityEventRow {
+  id: string
+  created_at: string
+  device_id: string
+  kind: string
+  decision: 'allow' | 'throttle' | 'reject'
+  detail: string | null
 }
 
 export interface CampaignRow {
   featured_animal_id: string | null
   featured_since: string | null
 }
-
-const SCHEMA_VERSION = 1
-
-const MIGRATIONS = [
-  `
-  CREATE TABLE IF NOT EXISTS meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS shelters (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    city TEXT NOT NULL,
-    region TEXT NOT NULL,
-    focus TEXT NOT NULL,
-    monogram TEXT NOT NULL,
-    intake_note TEXT NOT NULL,
-    fictional INTEGER NOT NULL DEFAULT 1
-  );
-  CREATE TABLE IF NOT EXISTS animals (
-    id TEXT PRIMARY KEY,
-    shelter_id TEXT NOT NULL REFERENCES shelters(id),
-    name TEXT NOT NULL,
-    species TEXT NOT NULL CHECK (species IN ('dog','cat','rabbit')),
-    breed_label TEXT NOT NULL DEFAULT '',
-    age_months INTEGER NOT NULL,
-    age_label TEXT NOT NULL,
-    photo TEXT NOT NULL,
-    photo_alt TEXT NOT NULL,
-    bio TEXT NOT NULL DEFAULT '',
-    need_score INTEGER NOT NULL CHECK (need_score BETWEEN 0 AND 100),
-    fundability_demo INTEGER NOT NULL CHECK (fundability_demo BETWEEN 0 AND 100),
-    intake_date TEXT NOT NULL,
-    demonstration_only INTEGER NOT NULL DEFAULT 1
-  );
-  CREATE TABLE IF NOT EXISTS sponsors (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    disclosure TEXT NOT NULL DEFAULT '',
-    budget_start_usd REAL NOT NULL CHECK (budget_start_usd >= 0),
-    budget_remaining_usd REAL NOT NULL CHECK (budget_remaining_usd >= 0)
-  );
-  CREATE TABLE IF NOT EXISTS devices (
-    id TEXT PRIMARY KEY,
-    first_seen TEXT NOT NULL,
-    last_seen TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS fundraising_actions (
-    id TEXT PRIMARY KEY,
-    created_at TEXT NOT NULL,
-    resolved_at TEXT,
-    type TEXT NOT NULL CHECK (type IN ('owner-boost','sponsor-share')),
-    status TEXT NOT NULL CHECK (status IN ('pending','simulated','rejected')),
-    amount_usd REAL NOT NULL CHECK (amount_usd > 0),
-    destination_kind TEXT NOT NULL CHECK (destination_kind IN ('shelter','general-care')),
-    shelter_id TEXT REFERENCES shelters(id),
-    animal_id TEXT REFERENCES animals(id),
-    share_card_id TEXT,
-    sponsor_id TEXT REFERENCES sponsors(id),
-    payer_label TEXT NOT NULL,
-    rejection_reason TEXT,
-    note TEXT NOT NULL,
-    device_id TEXT NOT NULL REFERENCES devices(id),
-    idempotency_key TEXT UNIQUE
-  );
-  CREATE INDEX IF NOT EXISTS idx_actions_created ON fundraising_actions (created_at DESC);
-  CREATE INDEX IF NOT EXISTS idx_actions_shelter ON fundraising_actions (shelter_id, status);
-  CREATE TABLE IF NOT EXISTS score_events (
-    id TEXT PRIMARY KEY,
-    created_at TEXT NOT NULL,
-    device_id TEXT NOT NULL REFERENCES devices(id),
-    score REAL,
-    source TEXT NOT NULL,
-    engine TEXT,
-    duration_ms INTEGER,
-    phash TEXT
-  );
-  CREATE INDEX IF NOT EXISTS idx_score_events_device ON score_events (device_id, created_at DESC);
-  CREATE TABLE IF NOT EXISTS campaign (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    featured_animal_id TEXT REFERENCES animals(id),
-    featured_since TEXT
-  );
-  CREATE TABLE IF NOT EXISTS rate_limit_hits (
-    device_id TEXT NOT NULL,
-    action TEXT NOT NULL,
-    at_ms INTEGER NOT NULL,
-    PRIMARY KEY (device_id, action, at_ms)
-  ) WITHOUT ROWID;
-  `,
-]
 
 const SIMULATION_NOTE = 'Simulated demonstration action — not real money.'
 
@@ -175,12 +125,48 @@ export class PawliftDb {
     this.db = new DatabaseSync(dbPath)
     this.db.exec('PRAGMA journal_mode = WAL;')
     this.db.exec('PRAGMA foreign_keys = ON;')
-    for (const migration of MIGRATIONS) this.db.exec(migration)
-    this.db
-      .prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)')
-      .run('schema_version', String(SCHEMA_VERSION))
+    this.runMigrations()
     this.seedIfEmpty()
     this.seededAt = new Date().toISOString()
+  }
+
+  /** Applies pending migrations in order, once each, inside transactions. */
+  private runMigrations(): void {
+    this.db.exec('CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);')
+    const applied = new Set(
+      (this.db.prepare('SELECT version FROM migrations').all() as unknown as Array<{ version: number }>).map((r) => r.version),
+    )
+    for (const migration of MIGRATIONS) {
+      if (applied.has(migration.version)) continue
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        this.db.exec(migration.sql)
+        this.db
+          .prepare('INSERT INTO migrations (version, name, applied_at) VALUES (?, ?, ?)')
+          .run(migration.version, migration.name, new Date().toISOString())
+        this.db.exec('COMMIT')
+        logger.info('migration applied', { version: migration.version, name: migration.name })
+      } catch (err) {
+        this.db.exec('ROLLBACK')
+        logger.error('migration failed', { version: migration.version, name: migration.name, err: String(err) })
+        throw err
+      }
+    }
+    this.db
+      .prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)')
+      .run('schema_version', String(MIGRATIONS[MIGRATIONS.length - 1].version))
+  }
+
+  schemaVersion(): number {
+    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get('schema_version') as { value: string } | undefined
+    return row ? Number.parseInt(row.value, 10) : 0
+  }
+
+  appliedMigrations(): Array<{ version: number; name: string }> {
+    return this.db.prepare('SELECT version, name FROM migrations ORDER BY version').all() as unknown as Array<{
+      version: number
+      name: string
+    }>
   }
 
   private seedIfEmpty(): void {
@@ -207,6 +193,9 @@ export class PawliftDb {
       .prepare('INSERT INTO sponsors (id, name, kind, disclosure, budget_start_usd, budget_remaining_usd) VALUES (?, ?, ?, ?, ?, ?)')
       .run(sponsor.id, sponsor.name, sponsor.kind, sponsor.disclosure, sponsor.budgetStartUsd, sponsor.budgetRemainingUsd)
     this.db.prepare('INSERT OR IGNORE INTO campaign (id, featured_animal_id, featured_since) VALUES (1, NULL, NULL)').run()
+    this.db
+      .prepare('INSERT OR IGNORE INTO model_metadata (id, connected, updated_at) VALUES (1, 0, ?)')
+      .run(new Date().toISOString())
   }
 
   // ------------------------------------------------------------------ reads
@@ -222,8 +211,16 @@ export class PawliftDb {
     return this.db.prepare('SELECT * FROM animals ORDER BY name').all() as unknown as AnimalRow[]
   }
 
+  getAnimal(id: string): AnimalRow | undefined {
+    return this.db.prepare('SELECT * FROM animals WHERE id = ?').get(id) as unknown as AnimalRow | undefined
+  }
+
   getSponsor(): SponsorRow {
     return this.db.prepare('SELECT * FROM sponsors LIMIT 1').get() as unknown as SponsorRow
+  }
+
+  getSponsors(): SponsorRow[] {
+    return this.db.prepare('SELECT * FROM sponsors ORDER BY name').all() as unknown as SponsorRow[]
   }
 
   getCampaign(): CampaignRow {
@@ -252,6 +249,37 @@ export class PawliftDb {
     return Boolean(this.db.prepare('SELECT 1 FROM shelters WHERE id = ?').get(id))
   }
 
+  getScoreEvent(id: string): ScoreEventRow | undefined {
+    return this.db.prepare('SELECT * FROM score_events WHERE id = ?').get(id) as unknown as ScoreEventRow | undefined
+  }
+
+  getShareCard(id: string): ShareCardRow | undefined {
+    return this.db.prepare('SELECT * FROM share_cards WHERE id = ?').get(id) as unknown as ShareCardRow | undefined
+  }
+
+  getSecurityEvents(limit = 100): SecurityEventRow[] {
+    return this.db
+      .prepare('SELECT * FROM security_events ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as unknown as SecurityEventRow[]
+  }
+
+  getModelMetadata(): { connected: boolean; name: string | null; version: string | null; sha256: string | null; inputSummary: string | null; updatedAt: string } {
+    const row = this.db.prepare('SELECT * FROM model_metadata WHERE id = 1').get() as unknown as
+      | { connected: number; name: string | null; version: string | null; sha256: string | null; input_summary: string | null; updated_at: string }
+      | undefined
+    if (!row) {
+      return { connected: false, name: null, version: null, sha256: null, inputSummary: null, updatedAt: new Date(0).toISOString() }
+    }
+    return {
+      connected: row.connected === 1,
+      name: row.name,
+      version: row.version,
+      sha256: row.sha256,
+      inputSummary: row.input_summary,
+      updatedAt: row.updated_at,
+    }
+  }
+
   // ---------------------------------------------------------------- devices
 
   upsertDevice(id: string, nowIso: string): void {
@@ -263,19 +291,101 @@ export class PawliftDb {
       .run(id, nowIso, nowIso)
   }
 
-  // ---------------------------------------------------------------- writes
+  // ---------------------------------------------------------------- animals
 
-  insertAction(entry: Omit<ActionRow, 'id'> & { id: string }): ActionRow {
+  insertAnimal(row: AnimalRow): AnimalRow {
+    this.db
+      .prepare(
+        `INSERT INTO animals (id, shelter_id, name, species, breed_label, age_months, age_label, photo, photo_alt, bio, need_score, fundability_demo, intake_date, demonstration_only)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      )
+      .run(
+        row.id, row.shelter_id, row.name, row.species, row.breed_label, row.age_months, row.age_label,
+        row.photo, row.photo_alt, row.bio, row.need_score, row.fundability_demo, row.intake_date,
+      )
+    return row
+  }
+
+  /** Partial animal update; only the provided columns change. */
+  updateAnimal(id: string, fields: Partial<Pick<AnimalRow, 'name' | 'breed_label' | 'bio' | 'age_months' | 'age_label' | 'need_score' | 'fundability_demo' | 'shelter_id'>>): AnimalRow | undefined {
+    const map: Record<string, string> = {
+      name: 'name',
+      breed_label: 'breed_label',
+      bio: 'bio',
+      age_months: 'age_months',
+      age_label: 'age_label',
+      need_score: 'need_score',
+      fundability_demo: 'fundability_demo',
+      shelter_id: 'shelter_id',
+    }
+    const sets = Object.keys(fields)
+      .filter((k) => map[k] !== undefined)
+      .map((k) => `${map[k]} = ?`)
+    if (sets.length === 0) return this.getAnimal(id)
+    this.db
+      .prepare(`UPDATE animals SET ${sets.join(', ')} WHERE id = ?`)
+      .run(...Object.values(fields).filter((v) => v !== undefined), id)
+    return this.getAnimal(id)
+  }
+
+  // ------------------------------------------------------------ share cards
+
+  upsertShareCard(input: {
+    id: string
+    createdAt: string
+    deviceId: string
+    animalId: string | null
+    shelterId: string | null
+    score: number | null
+    scoreIsDemonstration: boolean
+    message: string
+  }): { card: ShareCardRow; outcome: 'created' | 'updated' | 'conflict' } {
+    const existing = this.getShareCard(input.id)
+    if (existing) {
+      if (existing.device_id !== input.deviceId) {
+        return { card: existing, outcome: 'conflict' }
+      }
+      this.db
+        .prepare(
+          `UPDATE share_cards SET animal_id = ?, shelter_id = ?, score = ?, score_is_demonstration = ?, message = ? WHERE id = ?`,
+        )
+        .run(input.animalId, input.shelterId, input.score, input.scoreIsDemonstration ? 1 : 0, input.message, input.id)
+      return { card: this.getShareCard(input.id)!, outcome: 'updated' }
+    }
+    this.db
+      .prepare(
+        `INSERT INTO share_cards (id, created_at, device_id, animal_id, shelter_id, score, score_is_demonstration, message, sponsor_id, confirmation_count)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)`,
+      )
+      .run(input.id, input.createdAt, input.deviceId, input.animalId, input.shelterId, input.score, input.scoreIsDemonstration ? 1 : 0, input.message)
+    return { card: this.getShareCard(input.id)!, outcome: 'created' }
+  }
+
+  /** One confirmation per simulated action referencing the card. */
+  confirmShareCard(id: string): number | null {
+    const card = this.getShareCard(id)
+    if (!card) return null
+    this.db.prepare('UPDATE share_cards SET confirmation_count = confirmation_count + 1 WHERE id = ?').run(id)
+    return this.getShareCard(id)!.confirmation_count
+  }
+
+  setShareCardSponsor(id: string, sponsorId: string): void {
+    this.db.prepare('UPDATE share_cards SET sponsor_id = ? WHERE id = ?').run(sponsorId, id)
+  }
+
+  // ---------------------------------------------------------------- actions
+
+  insertAction(entry: ActionRow): ActionRow {
     this.db
       .prepare(
         `INSERT INTO fundraising_actions
-         (id, created_at, resolved_at, type, status, amount_usd, destination_kind, shelter_id, animal_id, share_card_id, sponsor_id, payer_label, rejection_reason, note, device_id, idempotency_key)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, created_at, resolved_at, type, status, amount_usd, destination_kind, shelter_id, animal_id, share_card_id, sponsor_id, payer_label, rejection_reason, note, device_id, idempotency_key, score_event_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         entry.id, entry.created_at, entry.resolved_at, entry.type, entry.status, entry.amount_usd,
         entry.destination_kind, entry.shelter_id, entry.animal_id, entry.share_card_id, entry.sponsor_id,
-        entry.payer_label, entry.rejection_reason, entry.note, entry.device_id, entry.idempotency_key,
+        entry.payer_label, entry.rejection_reason, entry.note, entry.device_id, entry.idempotency_key, entry.score_event_id,
       )
     return entry
   }
@@ -295,6 +405,7 @@ export class PawliftDb {
     sponsorName: string
     deviceId: string
     idempotencyKey: string | null
+    scoreEventId: string | null
   }): ActionRow {
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -328,7 +439,12 @@ export class PawliftDb {
         note: SIMULATION_NOTE,
         device_id: input.deviceId,
         idempotency_key: input.idempotencyKey,
+        score_event_id: input.scoreEventId,
       })
+      if (input.shareCardId && status === 'pending') {
+        this.confirmShareCard(input.shareCardId)
+        this.setShareCardSponsor(input.shareCardId, input.sponsorId)
+      }
       this.db.exec('COMMIT')
       return entry
     } catch (err) {
@@ -373,6 +489,8 @@ export class PawliftDb {
       .run(animalId, sinceIso)
   }
 
+  // ------------------------------------------------------------ score events
+
   insertScoreEvent(input: {
     id: string
     createdAt: string
@@ -382,12 +500,13 @@ export class PawliftDb {
     engine: string | null
     durationMs: number | null
     phash: string | null
-  }): void {
+  }): ScoreEventRow {
     this.db
       .prepare(
         'INSERT INTO score_events (id, created_at, device_id, score, source, engine, duration_ms, phash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       )
       .run(input.id, input.createdAt, input.deviceId, input.score, input.source, input.engine, input.durationMs, input.phash)
+    return this.getScoreEvent(input.id)!
   }
 
   recentPhashes(deviceId: string, sinceMs: number, limit = 10): string[] {
@@ -397,16 +516,35 @@ export class PawliftDb {
     return rows.map((r) => r.phash)
   }
 
+  // ---------------------------------------------------------- security events
+
+  logSecurityEvent(input: { deviceId: string; kind: string; decision: 'allow' | 'throttle' | 'reject'; detail?: string }): void {
+    this.db
+      .prepare('INSERT INTO security_events (id, created_at, device_id, kind, decision, detail) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(`sec_${randomUUID()}`, new Date().toISOString(), input.deviceId, input.kind, input.decision, input.detail ?? null)
+  }
+
+  // ------------------------------------------------------------ model metadata
+
+  setModelMetadata(input: { connected: boolean; name: string | null; version: string | null; sha256: string | null; inputSummary: string | null }): void {
+    this.db
+      .prepare(
+        `INSERT INTO model_metadata (id, name, version, sha256, input_summary, connected, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, version = excluded.version, sha256 = excluded.sha256,
+           input_summary = excluded.input_summary, connected = excluded.connected, updated_at = excluded.updated_at`,
+      )
+      .run(input.name, input.version, input.sha256, input.inputSummary, input.connected ? 1 : 0, new Date().toISOString())
+  }
+
   /** Demo reset: wipes simulated activity, restores the seed budget. */
   resetDemoData(): void {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       this.db.exec('DELETE FROM fundraising_actions;')
       this.db.exec('DELETE FROM score_events;')
+      this.db.exec('DELETE FROM security_events;')
       this.db.exec('DELETE FROM rate_limit_hits;')
-      this.db
-        .prepare('UPDATE sponsors SET budget_remaining_usd = budget_start_usd')
-        .run()
+      this.db.prepare('UPDATE sponsors SET budget_remaining_usd = budget_start_usd').run()
       this.db.prepare('UPDATE campaign SET featured_animal_id = NULL, featured_since = NULL WHERE id = 1').run()
       this.db.exec('COMMIT')
     } catch (err) {
