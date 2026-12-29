@@ -24159,7 +24159,9 @@ var RATE_LIMITS = {
   "campaign-featured": 10,
   "animal-write": 15,
   "share-card": 20,
-  "demo-reset": 3
+  "demo-reset": 3,
+  /** Failed admin-token attempts (BUG-011): brute-force ceiling. Correct tokens never consume. */
+  "admin-auth": 20
 };
 var BOOST_AMOUNTS_USD = [2, 5, 10];
 var SPONSOR_SHARE_USD = 5;
@@ -24458,6 +24460,46 @@ var MIGRATIONS = [
   CREATE INDEX IF NOT EXISTS idx_security_events_device ON security_events (device_id, created_at DESC);
   ALTER TABLE fundraising_actions ADD COLUMN score_event_id TEXT REFERENCES score_events(id);
   `
+  },
+  {
+    version: 3,
+    name: "idempotency-key-device-scoping",
+    // SECURITY (BUG-010): the global UNIQUE on idempotency_key let any device
+    // (a) replay another device's entry by resending its key — leaking that
+    // entry's payload — and (b) pre-claim a key the victim will use, turning
+    // their real action into an unhandled UNIQUE violation (500). The key is
+    // now unique PER DEVICE via a partial index; cross-device keys coexist.
+    sql: `
+  CREATE TABLE fundraising_actions_v3 (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    type TEXT NOT NULL CHECK (type IN ('owner-boost','sponsor-share')),
+    status TEXT NOT NULL CHECK (status IN ('pending','simulated','rejected')),
+    amount_usd REAL NOT NULL CHECK (amount_usd > 0),
+    destination_kind TEXT NOT NULL CHECK (destination_kind IN ('shelter','general-care')),
+    shelter_id TEXT REFERENCES shelters(id),
+    animal_id TEXT REFERENCES animals(id),
+    share_card_id TEXT,
+    sponsor_id TEXT REFERENCES sponsors(id),
+    payer_label TEXT NOT NULL,
+    rejection_reason TEXT,
+    note TEXT NOT NULL,
+    device_id TEXT NOT NULL REFERENCES devices(id),
+    idempotency_key TEXT,
+    score_event_id TEXT REFERENCES score_events(id)
+  );
+  INSERT INTO fundraising_actions_v3
+    (id, created_at, resolved_at, type, status, amount_usd, destination_kind, shelter_id, animal_id, share_card_id, sponsor_id, payer_label, rejection_reason, note, device_id, idempotency_key, score_event_id)
+  SELECT
+    id, created_at, resolved_at, type, status, amount_usd, destination_kind, shelter_id, animal_id, share_card_id, sponsor_id, payer_label, rejection_reason, note, device_id, idempotency_key, score_event_id
+  FROM fundraising_actions;
+  DROP TABLE fundraising_actions;
+  ALTER TABLE fundraising_actions_v3 RENAME TO fundraising_actions;
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_actions_device_idem ON fundraising_actions (device_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_actions_created ON fundraising_actions (created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_actions_shelter ON fundraising_actions (shelter_id, status);
+  `
   }
 ];
 
@@ -24587,8 +24629,13 @@ var PawliftDb = class {
   getAction(id) {
     return this.db.prepare("SELECT * FROM fundraising_actions WHERE id = ?").get(id);
   }
-  findActionByIdempotencyKey(key) {
-    return this.db.prepare("SELECT * FROM fundraising_actions WHERE idempotency_key = ?").get(key);
+  /**
+   * SECURITY (BUG-010): idempotency keys are scoped to the OWNING device.
+   * A key sent by a different device must never match — otherwise the
+   * endpoint would replay someone else's entry payload to the caller.
+   */
+  findActionByIdempotencyKey(deviceId, key) {
+    return this.db.prepare("SELECT * FROM fundraising_actions WHERE idempotency_key = ? AND device_id = ?").get(key, deviceId);
   }
   animalExists(id) {
     return Boolean(this.db.prepare("SELECT 1 FROM animals WHERE id = ?").get(id));
@@ -24840,7 +24887,7 @@ var PawliftDb = class {
 // server/rateLimit.ts
 function evaluateWindow(nowMs, hitTimestampsMs, windowMs, limit) {
   const windowStart = nowMs - windowMs;
-  const recent = hitTimestampsMs.filter((t) => t > windowStart && t <= nowMs);
+  const recent = hitTimestampsMs.filter((t) => t > windowStart);
   const used = recent.length;
   if (used >= limit) {
     const oldestRelevant = Math.min(...recent);
@@ -24861,26 +24908,49 @@ var RateLimitStore = class {
   }
   db;
   now;
+  lastGlobalSweepMs = Number.NEGATIVE_INFINITY;
   /** Registers one hit and decides whether the action is allowed. */
   consume(deviceId, action) {
     const limit = RATE_LIMITS[action];
     const windowMs = RATE_LIMITS.windowMs;
     const nowMs = this.now();
-    const rows = this.db.prepare("SELECT at_ms FROM rate_limit_hits WHERE device_id = ? AND action = ? AND at_ms > ? ORDER BY at_ms ASC").all(deviceId, action, nowMs - windowMs);
-    const decision = evaluateWindow(
-      nowMs,
-      rows.map((r) => r.at_ms),
-      windowMs,
-      limit
-    );
-    if (decision.allowed) {
-      this.db.prepare("INSERT INTO rate_limit_hits (device_id, action, at_ms) VALUES (?, ?, ?)").run(deviceId, action, nowMs);
-      this.purge(deviceId, action, nowMs - windowMs * 2);
+    this.sweepGlobally(nowMs, windowMs);
+    this.db.exec("BEGIN IMMEDIATE");
+    let decision;
+    try {
+      const rows = this.db.prepare("SELECT at_ms FROM rate_limit_hits WHERE device_id = ? AND action = ? AND at_ms > ? ORDER BY at_ms ASC").all(deviceId, action, nowMs - windowMs);
+      decision = evaluateWindow(
+        nowMs,
+        rows.map((r) => r.at_ms),
+        windowMs,
+        limit
+      );
+      if (decision.allowed) {
+        const maxAtMs = rows.length > 0 ? rows[rows.length - 1].at_ms : Number.NEGATIVE_INFINITY;
+        const atMs = Math.max(nowMs, Number.isFinite(maxAtMs) ? maxAtMs + 1 : nowMs);
+        this.db.prepare("INSERT INTO rate_limit_hits (device_id, action, at_ms) VALUES (?, ?, ?)").run(deviceId, action, atMs);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
     }
+    if (decision.allowed) this.purge(deviceId, action, nowMs - windowMs * 2);
     return decision;
   }
+  /** Removes this device's stale rows (bounded, runs on every allowed hit). */
   purge(deviceId, action, olderThanMs) {
     this.db.prepare("DELETE FROM rate_limit_hits WHERE device_id = ? AND action = ? AND at_ms < ?").run(deviceId, action, olderThanMs);
+  }
+  /**
+   * Purges rows from devices that never came back (id rotation abuse used to
+   * grow the table forever). Runs at most once per window to keep the cost
+   * amortized across requests.
+   */
+  sweepGlobally(nowMs, windowMs) {
+    if (nowMs - this.lastGlobalSweepMs < windowMs) return;
+    this.lastGlobalSweepMs = nowMs;
+    this.db.prepare("DELETE FROM rate_limit_hits WHERE at_ms < ?").run(nowMs - windowMs * 2);
   }
 };
 
@@ -25097,11 +25167,10 @@ function optString(value, maxLen, field) {
 }
 function optScore(value, field) {
   if (value === void 0 || value === null) return null;
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 0 || n > 100) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 100) {
     throw new ApiError(400, "invalid_field", `Field \u201C${field}\u201D must be a number between 0 and 100.`);
   }
-  return n;
+  return value;
 }
 var SPA_CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
 function createApp(options) {
@@ -25213,6 +25282,7 @@ function createApp(options) {
   });
   app.post("/api/animals", (req, res) => {
     consume(req, "animal-write");
+    const deviceId = requireDevice(req);
     const body = req.body;
     const name = optString(body.name, 60, "name");
     if (!name) throw new ApiError(400, "invalid_field", "Field \u201Cname\u201D is required.");
@@ -25220,10 +25290,10 @@ function createApp(options) {
     if (typeof species !== "string" || !SPECIES.includes(species)) {
       throw new ApiError(400, "invalid_field", `Field \u201Cspecies\u201D must be one of ${SPECIES.join(", ")}.`);
     }
-    const ageMonths = Number(body.ageMonths);
-    if (!Number.isFinite(ageMonths) || ageMonths < 0 || ageMonths > 480) {
+    if (typeof body.ageMonths !== "number" || !Number.isFinite(body.ageMonths) || body.ageMonths < 0 || body.ageMonths > 480) {
       throw new ApiError(400, "invalid_field", "Field \u201CageMonths\u201D must be a number between 0 and 480.");
     }
+    const ageMonths = body.ageMonths;
     const needScore = optScore(body.needScore, "needScore");
     const fundabilityDemo = optScore(body.fundabilityDemo, "fundabilityDemo");
     if (needScore === null || fundabilityDemo === null) {
@@ -25251,10 +25321,12 @@ function createApp(options) {
       intake_date: new Date(cfg.now()).toISOString().slice(0, 10)
     });
     logger.info("animal created", { animalId: row.id, device: requireDevice(req) });
+    db.logSecurityEvent({ deviceId, kind: "animal-write", decision: "allow", detail: `${row.id} created` });
     res.status(201).json({ animal: toClientAnimal(row) });
   });
   app.patch("/api/animals/:id", (req, res) => {
     consume(req, "animal-write");
+    const deviceId = requireDevice(req);
     const id = optString(req.params.id, 64, "id");
     if (!id || !db.animalExists(id)) throw new ApiError(404, "unknown_animal", `No animal with id \u201C${id}\u201D.`);
     const body = req.body;
@@ -25267,10 +25339,11 @@ function createApp(options) {
     if (body.breedLabel !== void 0) fields.breed_label = optString(body.breedLabel, 60, "breedLabel") ?? void 0;
     if (body.bio !== void 0) fields.bio = optString(body.bio, 400, "bio") ?? void 0;
     if (body.ageMonths !== void 0) {
-      const n = Number(body.ageMonths);
-      if (!Number.isFinite(n) || n < 0 || n > 480) throw new ApiError(400, "invalid_field", "Field \u201CageMonths\u201D must be between 0 and 480.");
-      fields.age_months = Math.round(n);
-      fields.age_label = ageLabelFromMonths(Math.round(n));
+      if (typeof body.ageMonths !== "number" || !Number.isFinite(body.ageMonths) || body.ageMonths < 0 || body.ageMonths > 480) {
+        throw new ApiError(400, "invalid_field", "Field \u201CageMonths\u201D must be a number between 0 and 480.");
+      }
+      fields.age_months = Math.round(body.ageMonths);
+      fields.age_label = ageLabelFromMonths(Math.round(body.ageMonths));
     }
     if (body.needScore !== void 0) fields.need_score = optScore(body.needScore, "needScore") ?? void 0;
     if (body.fundabilityDemo !== void 0) fields.fundability_demo = optScore(body.fundabilityDemo, "fundabilityDemo") ?? void 0;
@@ -25281,6 +25354,7 @@ function createApp(options) {
     }
     const updated = db.updateAnimal(id, fields);
     if (!updated) throw new ApiError(404, "unknown_animal", `No animal with id \u201C${id}\u201D.`);
+    db.logSecurityEvent({ deviceId, kind: "animal-write", decision: "allow", detail: `${id} updated` });
     res.json({ animal: toClientAnimal(updated) });
   });
   app.get("/api/sponsors", (_req, res) => {
@@ -25320,8 +25394,11 @@ function createApp(options) {
     const source = optString(body.source, 40, "source");
     if (!source) throw new ApiError(400, "invalid_field", "Field \u201Csource\u201D is required.");
     const engine = optString(body.engine, 60, "engine");
-    const durationRaw = body.durationMs === void 0 ? null : Number(body.durationMs);
-    const durationMs = durationRaw === null ? null : Math.round(durationRaw);
+    const durationRaw = body.durationMs;
+    if (durationRaw !== void 0 && durationRaw !== null && (typeof durationRaw !== "number" || !Number.isFinite(durationRaw))) {
+      throw new ApiError(400, "invalid_field", "Field \u201CdurationMs\u201D must be a number.");
+    }
+    const durationMs = durationRaw === void 0 || durationRaw === null ? null : Math.round(durationRaw);
     if (durationMs !== null && (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > 36e5)) {
       throw new ApiError(400, "invalid_field", "Field \u201CdurationMs\u201D must be between 0 and 3,600,000.");
     }
@@ -25364,7 +25441,7 @@ function createApp(options) {
     const body = req.body;
     const idempotencyKey = optString(body.idempotencyKey, 64, "idempotencyKey");
     if (idempotencyKey) {
-      const existing = db.findActionByIdempotencyKey(idempotencyKey);
+      const existing = db.findActionByIdempotencyKey(deviceId, idempotencyKey);
       if (existing) {
         db.logSecurityEvent({ deviceId, kind: "duplicate-action", decision: "allow", detail: `idempotent replay of ${existing.id}` });
         res.json({ entry: toClientEntry(existing), replayed: true });
@@ -25372,9 +25449,9 @@ function createApp(options) {
       }
     }
     consume(req, "owner-boost");
-    const amountUsd = Number(body.amountUsd);
-    if (!BOOST_AMOUNTS_USD.includes(amountUsd)) {
-      throw new ApiError(400, "invalid_amount", `Field \u201CamountUsd\u201D must be one of ${BOOST_AMOUNTS_USD.join(", ")}.`);
+    const amountUsd = body.amountUsd;
+    if (typeof amountUsd !== "number" || !Number.isFinite(amountUsd) || !BOOST_AMOUNTS_USD.includes(amountUsd)) {
+      throw new ApiError(400, "invalid_amount", `Field \u201CamountUsd\u201D must be one of ${BOOST_AMOUNTS_USD.join(", ")} as a number.`);
     }
     const animalId = optString(body.animalId, 64, "animalId");
     if (animalId && !db.animalExists(animalId)) throw new ApiError(404, "unknown_animal", `No animal with id \u201C${animalId}\u201D.`);
@@ -25419,7 +25496,7 @@ function createApp(options) {
     const body = req.body;
     const idempotencyKey = optString(body.idempotencyKey, 64, "idempotencyKey");
     if (idempotencyKey) {
-      const existing = db.findActionByIdempotencyKey(idempotencyKey);
+      const existing = db.findActionByIdempotencyKey(deviceId, idempotencyKey);
       if (existing) {
         db.logSecurityEvent({ deviceId, kind: "duplicate-action", decision: "allow", detail: `idempotent replay of ${existing.id}` });
         res.json({ entry: toClientEntry(existing), replayed: true });
@@ -25566,6 +25643,7 @@ function createApp(options) {
     res.json({ model: db.getModelMetadata() });
   });
   app.get("/api/admin/security-events", (req, res) => {
+    const deviceId = requireDevice(req);
     if (!cfg.adminToken) {
       throw new ApiError(403, "admin_disabled", "Administrative visibility is disabled on this deployment (no ADMIN_TOKEN configured).");
     }
@@ -25573,6 +25651,8 @@ function createApp(options) {
     const presented = Buffer.from(header.replace(/^Bearer\s+/i, ""));
     const expected = Buffer.from(cfg.adminToken);
     if (presented.length !== expected.length || !(0, import_node_crypto2.timingSafeEqual)(presented, expected)) {
+      db.logSecurityEvent({ deviceId, kind: "admin-auth-failed", decision: "reject", detail: "invalid bearer token" });
+      consume(req, "admin-auth");
       throw new ApiError(403, "admin_forbidden", "Invalid admin token.");
     }
     const limitRaw = Number.parseInt(String(req.query.limit ?? "100"), 10);
@@ -25583,8 +25663,10 @@ function createApp(options) {
     if (!cfg.allowDemoReset) {
       throw new ApiError(403, "reset_disabled", "Demonstration reset is disabled on this deployment.");
     }
+    const deviceId = requireDevice(req);
     consume(req, "demo-reset");
     db.resetDemoData();
+    db.logSecurityEvent({ deviceId, kind: "demo-reset", decision: "allow", detail: "all simulated data cleared" });
     res.json({ ok: true });
   });
   if (options.distDir) {

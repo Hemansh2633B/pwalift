@@ -237,8 +237,15 @@ export class PawliftDb {
     return this.db.prepare('SELECT * FROM fundraising_actions WHERE id = ?').get(id) as unknown as ActionRow | undefined
   }
 
-  findActionByIdempotencyKey(key: string): ActionRow | undefined {
-    return this.db.prepare('SELECT * FROM fundraising_actions WHERE idempotency_key = ?').get(key) as unknown as ActionRow | undefined
+  /**
+   * SECURITY (BUG-010): idempotency keys are scoped to the OWNING device.
+   * A key sent by a different device must never match — otherwise the
+   * endpoint would replay someone else's entry payload to the caller.
+   */
+  findActionByIdempotencyKey(deviceId: string, key: string): ActionRow | undefined {
+    return this.db
+      .prepare('SELECT * FROM fundraising_actions WHERE idempotency_key = ? AND device_id = ?')
+      .get(key, deviceId) as unknown as ActionRow | undefined
   }
 
   animalExists(id: string): boolean {

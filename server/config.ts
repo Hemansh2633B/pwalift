@@ -52,6 +52,8 @@ export const RATE_LIMITS = {
   'animal-write': 15,
   'share-card': 20,
   'demo-reset': 3,
+  /** Failed admin-token attempts (BUG-011): brute-force ceiling. Correct tokens never consume. */
+  'admin-auth': 20,
 } as const
 
 export type RateLimitedAction = Exclude<keyof typeof RATE_LIMITS, 'windowMs'>

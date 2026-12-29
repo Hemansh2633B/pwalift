@@ -175,11 +175,11 @@ function optString(value: unknown, maxLen: number, field: string): string | null
 
 function optScore(value: unknown, field: string): number | null {
   if (value === undefined || value === null) return null
-  const n = Number(value)
-  if (!Number.isFinite(n) || n < 0 || n > 100) {
+  // Strict: no string/boolean/null coercion (BUG-013).
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100) {
     throw new ApiError(400, 'invalid_field', `Field “${field}” must be a number between 0 and 100.`)
   }
-  return n
+  return value
 }
 
 /** Content-Security-Policy for the served SPA (BACKLOG-001, production only). */
@@ -322,6 +322,7 @@ export function createApp(options: CreateAppOptions): { app: Express; db: Pawlif
 
   app.post('/api/animals', (req, res) => {
     consume(req, 'animal-write')
+    const deviceId = requireDevice(req)
     const body = req.body as Record<string, unknown>
     const name = optString(body.name, 60, 'name')
     if (!name) throw new ApiError(400, 'invalid_field', 'Field “name” is required.')
@@ -329,10 +330,10 @@ export function createApp(options: CreateAppOptions): { app: Express; db: Pawlif
     if (typeof species !== 'string' || !SPECIES.includes(species as (typeof SPECIES)[number])) {
       throw new ApiError(400, 'invalid_field', `Field “species” must be one of ${SPECIES.join(', ')}.`)
     }
-    const ageMonths = Number(body.ageMonths)
-    if (!Number.isFinite(ageMonths) || ageMonths < 0 || ageMonths > 480) {
+    if (typeof body.ageMonths !== 'number' || !Number.isFinite(body.ageMonths) || body.ageMonths < 0 || body.ageMonths > 480) {
       throw new ApiError(400, 'invalid_field', 'Field “ageMonths” must be a number between 0 and 480.')
     }
+    const ageMonths = body.ageMonths
     const needScore = optScore(body.needScore, 'needScore')
     const fundabilityDemo = optScore(body.fundabilityDemo, 'fundabilityDemo')
     if (needScore === null || fundabilityDemo === null) {
@@ -360,11 +361,13 @@ export function createApp(options: CreateAppOptions): { app: Express; db: Pawlif
       intake_date: new Date(cfg.now()).toISOString().slice(0, 10),
     })
     logger.info('animal created', { animalId: row.id, device: requireDevice(req) })
+    db.logSecurityEvent({ deviceId, kind: 'animal-write', decision: 'allow', detail: `${row.id} created` })
     res.status(201).json({ animal: toClientAnimal(row) })
   })
 
   app.patch('/api/animals/:id', (req, res) => {
     consume(req, 'animal-write')
+    const deviceId = requireDevice(req)
     const id = optString(req.params.id, 64, 'id')
     if (!id || !db.animalExists(id)) throw new ApiError(404, 'unknown_animal', `No animal with id “${id}”.`)
     const body = req.body as Record<string, unknown>
@@ -377,10 +380,11 @@ export function createApp(options: CreateAppOptions): { app: Express; db: Pawlif
     if (body.breedLabel !== undefined) fields.breed_label = optString(body.breedLabel, 60, 'breedLabel') ?? undefined
     if (body.bio !== undefined) fields.bio = optString(body.bio, 400, 'bio') ?? undefined
     if (body.ageMonths !== undefined) {
-      const n = Number(body.ageMonths)
-      if (!Number.isFinite(n) || n < 0 || n > 480) throw new ApiError(400, 'invalid_field', 'Field “ageMonths” must be between 0 and 480.')
-      fields.age_months = Math.round(n)
-      fields.age_label = ageLabelFromMonths(Math.round(n))
+      if (typeof body.ageMonths !== 'number' || !Number.isFinite(body.ageMonths) || body.ageMonths < 0 || body.ageMonths > 480) {
+        throw new ApiError(400, 'invalid_field', 'Field “ageMonths” must be a number between 0 and 480.')
+      }
+      fields.age_months = Math.round(body.ageMonths)
+      fields.age_label = ageLabelFromMonths(Math.round(body.ageMonths))
     }
     if (body.needScore !== undefined) fields.need_score = optScore(body.needScore, 'needScore') ?? undefined
     if (body.fundabilityDemo !== undefined) fields.fundability_demo = optScore(body.fundabilityDemo, 'fundabilityDemo') ?? undefined
@@ -391,6 +395,8 @@ export function createApp(options: CreateAppOptions): { app: Express; db: Pawlif
     }
     const updated = db.updateAnimal(id, fields)
     if (!updated) throw new ApiError(404, 'unknown_animal', `No animal with id “${id}”.`)
+    // Audit trail: edits to public demonstration records are security events.
+    db.logSecurityEvent({ deviceId, kind: 'animal-write', decision: 'allow', detail: `${id} updated` })
     res.json({ animal: toClientAnimal(updated) })
   })
 
@@ -434,8 +440,11 @@ export function createApp(options: CreateAppOptions): { app: Express; db: Pawlif
     const source = optString(body.source, 40, 'source')
     if (!source) throw new ApiError(400, 'invalid_field', 'Field “source” is required.')
     const engine = optString(body.engine, 60, 'engine')
-    const durationRaw = body.durationMs === undefined ? null : Number(body.durationMs)
-    const durationMs = durationRaw === null ? null : Math.round(durationRaw)
+    const durationRaw = body.durationMs
+    if (durationRaw !== undefined && durationRaw !== null && (typeof durationRaw !== 'number' || !Number.isFinite(durationRaw))) {
+      throw new ApiError(400, 'invalid_field', 'Field “durationMs” must be a number.')
+    }
+    const durationMs = durationRaw === undefined || durationRaw === null ? null : Math.round(durationRaw)
     if (durationMs !== null && (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > 3_600_000)) {
       throw new ApiError(400, 'invalid_field', 'Field “durationMs” must be between 0 and 3,600,000.')
     }
@@ -480,7 +489,7 @@ export function createApp(options: CreateAppOptions): { app: Express; db: Pawlif
     const body = req.body as Record<string, unknown>
     const idempotencyKey = optString(body.idempotencyKey, 64, 'idempotencyKey')
     if (idempotencyKey) {
-      const existing = db.findActionByIdempotencyKey(idempotencyKey)
+      const existing = db.findActionByIdempotencyKey(deviceId, idempotencyKey)
       if (existing) {
         db.logSecurityEvent({ deviceId, kind: 'duplicate-action', decision: 'allow', detail: `idempotent replay of ${existing.id}` })
         res.json({ entry: toClientEntry(existing), replayed: true })
@@ -489,9 +498,11 @@ export function createApp(options: CreateAppOptions): { app: Express; db: Pawlif
     }
     consume(req, 'owner-boost')
 
-    const amountUsd = Number(body.amountUsd)
-    if (!BOOST_AMOUNTS_USD.includes(amountUsd as (typeof BOOST_AMOUNTS_USD)[number])) {
-      throw new ApiError(400, 'invalid_amount', `Field “amountUsd” must be one of ${BOOST_AMOUNTS_USD.join(', ')}.`)
+    // Strict numeric typing: Number() coercion would silently accept null → 0,
+    // "2" → 2 or true → 1 (BUG-013) — writes must come as real JSON numbers.
+    const amountUsd = body.amountUsd
+    if (typeof amountUsd !== 'number' || !Number.isFinite(amountUsd) || !(BOOST_AMOUNTS_USD as readonly number[]).includes(amountUsd)) {
+      throw new ApiError(400, 'invalid_amount', `Field “amountUsd” must be one of ${BOOST_AMOUNTS_USD.join(', ')} as a number.`)
     }
     const animalId = optString(body.animalId, 64, 'animalId')
     if (animalId && !db.animalExists(animalId)) throw new ApiError(404, 'unknown_animal', `No animal with id “${animalId}”.`)
@@ -539,7 +550,7 @@ export function createApp(options: CreateAppOptions): { app: Express; db: Pawlif
     const body = req.body as Record<string, unknown>
     const idempotencyKey = optString(body.idempotencyKey, 64, 'idempotencyKey')
     if (idempotencyKey) {
-      const existing = db.findActionByIdempotencyKey(idempotencyKey)
+      const existing = db.findActionByIdempotencyKey(deviceId, idempotencyKey)
       if (existing) {
         db.logSecurityEvent({ deviceId, kind: 'duplicate-action', decision: 'allow', detail: `idempotent replay of ${existing.id}` })
         res.json({ entry: toClientEntry(existing), replayed: true })
@@ -709,6 +720,7 @@ export function createApp(options: CreateAppOptions): { app: Express; db: Pawlif
   // ---------------------------------------------------------------- admin
 
   app.get('/api/admin/security-events', (req, res) => {
+    const deviceId = requireDevice(req)
     if (!cfg.adminToken) {
       throw new ApiError(403, 'admin_disabled', 'Administrative visibility is disabled on this deployment (no ADMIN_TOKEN configured).')
     }
@@ -716,6 +728,10 @@ export function createApp(options: CreateAppOptions): { app: Express; db: Pawlif
     const presented = Buffer.from(header.replace(/^Bearer\s+/i, ''))
     const expected = Buffer.from(cfg.adminToken)
     if (presented.length !== expected.length || !timingSafeEqual(presented, expected)) {
+      // SECURITY (BUG-011): failed attempts are audited and throttled so the
+      // token cannot be brute-forced. Correct tokens never consume the bucket.
+      db.logSecurityEvent({ deviceId, kind: 'admin-auth-failed', decision: 'reject', detail: 'invalid bearer token' })
+      consume(req, 'admin-auth')
       throw new ApiError(403, 'admin_forbidden', 'Invalid admin token.')
     }
     const limitRaw = Number.parseInt(String(req.query.limit ?? '100'), 10)
@@ -727,8 +743,12 @@ export function createApp(options: CreateAppOptions): { app: Express; db: Pawlif
     if (!cfg.allowDemoReset) {
       throw new ApiError(403, 'reset_disabled', 'Demonstration reset is disabled on this deployment.')
     }
+    const deviceId = requireDevice(req)
     consume(req, 'demo-reset')
     db.resetDemoData()
+    // Logged after the wipe so the audit row itself survives it: the reset
+    // clears EVERY visitor's simulated data (documented blast radius).
+    db.logSecurityEvent({ deviceId, kind: 'demo-reset', decision: 'allow', detail: 'all simulated data cleared' })
     res.json({ ok: true })
   })
 

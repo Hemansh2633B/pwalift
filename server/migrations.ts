@@ -143,4 +143,44 @@ export const MIGRATIONS: Migration[] = [
   ALTER TABLE fundraising_actions ADD COLUMN score_event_id TEXT REFERENCES score_events(id);
   `,
   },
+  {
+    version: 3,
+    name: 'idempotency-key-device-scoping',
+    // SECURITY (BUG-010): the global UNIQUE on idempotency_key let any device
+    // (a) replay another device's entry by resending its key — leaking that
+    // entry's payload — and (b) pre-claim a key the victim will use, turning
+    // their real action into an unhandled UNIQUE violation (500). The key is
+    // now unique PER DEVICE via a partial index; cross-device keys coexist.
+    sql: `
+  CREATE TABLE fundraising_actions_v3 (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    type TEXT NOT NULL CHECK (type IN ('owner-boost','sponsor-share')),
+    status TEXT NOT NULL CHECK (status IN ('pending','simulated','rejected')),
+    amount_usd REAL NOT NULL CHECK (amount_usd > 0),
+    destination_kind TEXT NOT NULL CHECK (destination_kind IN ('shelter','general-care')),
+    shelter_id TEXT REFERENCES shelters(id),
+    animal_id TEXT REFERENCES animals(id),
+    share_card_id TEXT,
+    sponsor_id TEXT REFERENCES sponsors(id),
+    payer_label TEXT NOT NULL,
+    rejection_reason TEXT,
+    note TEXT NOT NULL,
+    device_id TEXT NOT NULL REFERENCES devices(id),
+    idempotency_key TEXT,
+    score_event_id TEXT REFERENCES score_events(id)
+  );
+  INSERT INTO fundraising_actions_v3
+    (id, created_at, resolved_at, type, status, amount_usd, destination_kind, shelter_id, animal_id, share_card_id, sponsor_id, payer_label, rejection_reason, note, device_id, idempotency_key, score_event_id)
+  SELECT
+    id, created_at, resolved_at, type, status, amount_usd, destination_kind, shelter_id, animal_id, share_card_id, sponsor_id, payer_label, rejection_reason, note, device_id, idempotency_key, score_event_id
+  FROM fundraising_actions;
+  DROP TABLE fundraising_actions;
+  ALTER TABLE fundraising_actions_v3 RENAME TO fundraising_actions;
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_actions_device_idem ON fundraising_actions (device_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_actions_created ON fundraising_actions (created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_actions_shelter ON fundraising_actions (shelter_id, status);
+  `,
+  },
 ]

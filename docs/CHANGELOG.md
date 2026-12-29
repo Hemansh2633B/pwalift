@@ -34,6 +34,14 @@ All notable changes to Pawlift. This project adheres to [Semantic Versioning](ht
 ### Added — Documentation
 - `docs/API.md`, `docs/DATABASE.md`, `docs/DEPLOYMENT.md`, `docs/TESTING.md`, `docs/USER_GUIDE.md`, this changelog; `docs/ARCHITECTURE.md` superseded by `docs/ARCHITECTURE.md`.
 
+### Security hardening (2026-12-29 audit — `docs/SECURITY_AUDIT.md`)
+- **BUG-010 (high):** idempotency keys are now device-scoped (schema **v3** partial unique index + scoped lookups) — another device's key can neither replay someone else's ledger entry nor break a victim's retry via a pre-claimed key. Real v2→v3 upgrade tested and verified live.
+- **BUG-011 (medium):** admin endpoint attempts are audited and throttled (20 failures per window ⇒ `429`); correct tokens are never throttled.
+- **BUG-012 (medium):** rate limiting is transactional (`BEGIN IMMEDIATE`), per-device timestamps monotonic (same-millisecond collisions no longer produce 500s), and a global sweep bounds table growth from device-id rotation.
+- **BUG-013 (medium):** strict JSON-number typing on all write paths (`null`/string/boolean coercion refused).
+- Audit trail added for demo resets and animal writes; path traversal, stack-leak and parameterization verified clean; concurrency proof added (parallel shares cannot overspend: 4 accepted / 6 visible rejections / $0 remaining).
+- Suite grows 141 → **157 tests / 25 files**; `npm audit` 0; typecheck 0; build clean.
+
 ### Fixed
 - BUG-006: refused boost actions on the ledger screen were silently ignored — now surfaced with an explicit error toast.
 - Share-card registration: an owner refreshing their card's metadata received `409 share_card_conflict` (upsert conflated update with foreign-device conflict) — now `201` with the update applied, conflict only for other devices.

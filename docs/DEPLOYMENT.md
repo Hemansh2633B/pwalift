@@ -27,7 +27,7 @@ Development is two processes: `npm run server:dev` (API on 8787) + `npm run dev`
 | `VITE_API_BASE_URL` (client build) | `/api` | Only needed for split hosting |
 | `VITE_DISABLE_BACKEND` (client build) | — | `1` forces local demo mode (static hosting) |
 
-No credentials or payment secrets are required or used — the demo has no payment provider and the model artifact is a public static file. `ADMIN_TOKEN` is an operator visibility token for abuse-decision logs, never a user credential; a value shorter than 16 characters is ignored (fail-closed).
+No credentials or payment secrets are required or used — the demo has no payment provider and the model artifact is a public static file. `ADMIN_TOKEN` is an operator visibility token for abuse-decision logs, never a user credential; a value shorter than 16 characters is ignored (fail-closed). Failed admin attempts are throttled server-side (20 per 10 min). Operational rule: **schema migrations are append-only and applied at boot** — never edit an already-deployed migration; fix forward with a new version (`docs/SECURITY_AUDIT.md §5`).
 
 ## Docker
 

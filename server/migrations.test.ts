@@ -3,6 +3,7 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { PawliftDb } from './db'
 import { MIGRATIONS } from './migrations'
 
@@ -118,5 +119,100 @@ describe('share_cards repository (schema v2)', () => {
     expect(conflict.outcome).toBe('conflict')
     // Original metadata is untouched by the conflicting write.
     expect(db.getShareCard('PWL-UPSER1')!.message).toBe('Updated')
+  })
+})
+
+describe('v2 → v3 upgrade path (BUG-010 fix on existing databases)', () => {
+  it('migrates a real v2 database file: data survives, per-device key uniqueness replaces the global one', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pwalift-upgrade-'))
+    dirs.push(dir)
+    const path = join(dir, 'legacy-v2.db')
+
+    // Build a genuine v2 database with the shipped v1+v2 migration SQL.
+    const legacy = new DatabaseSync(path)
+    legacy.exec('PRAGMA foreign_keys = ON')
+    // The runner creates the migrations bookkeeping table before anything else.
+    legacy.exec('CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);')
+    // Apply v1+v2 exactly as the runner would — including recording them —
+    // so the resulting file is indistinguishable from a real v2 deployment.
+    for (const migration of MIGRATIONS.slice(0, 2)) {
+      legacy.exec(migration.sql)
+      legacy
+        .prepare('INSERT INTO migrations (version, name, applied_at) VALUES (?, ?, ?)')
+        .run(migration.version, migration.name, new Date().toISOString())
+    }
+    const nowIso = new Date().toISOString()
+    for (const d of ['legacy-device-a', 'legacy-device-b']) {
+      legacy.prepare('INSERT INTO devices (id, first_seen, last_seen) VALUES (?, ?, ?)').run(d, nowIso, nowIso)
+    }
+    // Raw migration SQL does not seed; add the FK targets the rows need.
+    legacy
+      .prepare(
+        'INSERT INTO shelters (id, name, city, region, focus, monogram, intake_note) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run('shl_sunrise', 'Sunrise Street Animal Shelter', 'Guwahati', 'Assam', 'street-animal care', 'SS', 'Fictional demonstration shelter.')
+    const insertAction = legacy.prepare(
+      `INSERT INTO fundraising_actions (id, created_at, resolved_at, type, status, amount_usd, destination_kind, shelter_id, animal_id, share_card_id, sponsor_id, payer_label, rejection_reason, note, device_id, idempotency_key)
+       VALUES (?, ?, NULL, 'owner-boost', 'pending', 2, 'shelter', 'shl_sunrise', NULL, NULL, NULL, 'Photo owner (visitor)', NULL, 'Simulated demonstration action — not real money.', ?, ?)`,
+    )
+    insertAction.run('act_legacy_1', nowIso, 'legacy-device-a', 'key-a')
+    insertAction.run('act_legacy_2', nowIso, 'legacy-device-b', 'key-b')
+    legacy.close()
+
+    // Reopen with the current code: v3 must apply transparently.
+    const upgraded = new PawliftDb(path)
+    try {
+      expect(upgraded.schemaVersion()).toBe(3)
+      const actions = upgraded.getActions(50)
+      expect(actions.map((a) => a.id).sort()).toEqual(['act_legacy_1', 'act_legacy_2'])
+      // Old distinct keys are intact…
+      expect(actions.every((a) => a.idempotency_key !== null)).toBe(true)
+      // …and the NEW per-device uniqueness holds: same key, different device → allowed.
+      expect(() =>
+        upgraded.insertAction({
+          id: 'act_legacy_3',
+          created_at: nowIso,
+          resolved_at: null,
+          type: 'owner-boost',
+          status: 'pending',
+          amount_usd: 2,
+          destination_kind: 'shelter',
+          shelter_id: 'shl_sunrise',
+          animal_id: null,
+          share_card_id: null,
+          sponsor_id: null,
+          payer_label: 'Photo owner (visitor)',
+          rejection_reason: null,
+          note: 'Simulated demonstration action — not real money.',
+          device_id: 'legacy-device-a',
+          idempotency_key: 'key-b', // taken by device-b under v2 — legal per-device now
+          score_event_id: null,
+        }),
+      ).not.toThrow()
+      // Same device reusing a key is still rejected (real idempotency protection).
+      expect(() =>
+        upgraded.insertAction({
+          id: 'act_legacy_4',
+          created_at: nowIso,
+          resolved_at: null,
+          type: 'owner-boost',
+          status: 'pending',
+          amount_usd: 2,
+          destination_kind: 'shelter',
+          shelter_id: 'shl_sunrise',
+          animal_id: null,
+          share_card_id: null,
+          sponsor_id: null,
+          payer_label: 'Photo owner (visitor)',
+          rejection_reason: null,
+          note: 'Simulated demonstration action — not real money.',
+          device_id: 'legacy-device-b',
+          idempotency_key: 'key-b',
+          score_event_id: null,
+        }),
+      ).toThrow()
+    } finally {
+      upgraded.close()
+    }
   })
 })

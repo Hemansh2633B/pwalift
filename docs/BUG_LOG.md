@@ -115,6 +115,42 @@
 - **Resolution:** empty strings are accepted for optional string fields; required fields (`name`) and the PATCH name guard still reject emptiness explicitly.
 - **Status:** fixed (2026-12-29). **Guard:** `server/api.v2.test.ts` owner re-register with `message: ""`; empty-name cases stay `400`.
 
+#### BUG-010 — Idempotency keys were globally unique, not device-scoped
+- **Opened:** 2026-12-29 · **Severity:** high · **Area:** backend / multi-user safety (security audit)
+- **Description:** `fundraising_actions.idempotency_key` carried a GLOBAL `UNIQUE` and the replay lookup ignored the device. A device that learned another device's key could (a) replay that device's ledger entry and read its payload, or (b) pre-claim a key the victim would later use — the victim's real action then hit an unhandled `UNIQUE` violation (500) on every retry.
+- **Resolution:** schema **v3** migration rebuilds the table with a partial unique index `(device_id, idempotency_key) WHERE idempotency_key IS NOT NULL`; the lookup is device-scoped; the real v2→v3 file upgrade is covered by a test that builds a genuine v2 database and reopens it.
+- **Status:** fixed (2026-12-29). **Guard:** `server/api.security.test.ts` (cross-device coexistence, same-device replay intact, pre-claim harmless, upgrade path).
+
+#### BUG-011 — Admin endpoint could be brute-forced without limit
+- **Opened:** 2026-12-29 · **Severity:** medium · **Area:** backend / auth (security audit)
+- **Description:** `GET /api/admin/security-events` compared the bearer token with no attempt budget — unlimited guessing of `ADMIN_TOKEN`.
+- **Resolution:** failed attempts are audited (`admin-auth-failed` security events) and throttled (new `admin-auth` bucket, 20 per window → `429 + Retry-After`); correct tokens never consume the bucket so operators cannot be locked out by noise.
+- **Status:** fixed (2026-12-29). **Guard:** `server/api.security.test.ts`.
+
+#### BUG-012 — Rate-limit store grew without bound and could over-admit; same-ms writes collided
+- **Opened:** 2026-12-29 · **Severity:** medium · **Area:** backend / abuse controls (security audit)
+- **Description:** three defects in `RateLimitStore`: (1) rows of abandoned device ids were never purged — id rotation grew the table forever; (2) read-then-insert was not transactional — interleaved requests could over-admit; (3) two requests in the same millisecond collided on the table's primary key and one returned 500 (exposed by the new concurrency test).
+- **Resolution:** admission is wrapped in `BEGIN IMMEDIATE`; per-`(device, action)` timestamps are monotonic (collision impossible); a global sweep amortized to once per window purges rotation debris; `evaluateWindow` counts future-bumped burst timestamps toward the limit (a naive upper-bound filter would have weakened the cap).
+- **Status:** fixed (2026-12-29). **Guard:** `server/rateLimit.test.ts` store tests (exactly 10 of 25 admitted; sweep purges; amortized) + `server/api.security.test.ts` concurrency tests.
+
+#### BUG-013 — Silent numeric coercion accepted null/string/boolean writes
+- **Opened:** 2026-12-29 · **Severity:** medium · **Area:** backend / data integrity (security audit)
+- **Description:** `Number(body.x)` coerced `null → 0`, `"7" → 7`, `true → 1` — e.g. `ageMonths: null` silently created an animal aged 0; string amounts/scores passed validation on write endpoints (POST/PATCH animals, boost amount, score-event fields, share-card score).
+- **Resolution:** strict JSON-number typing enforced on all numeric write fields; coercion attempts return `400 invalid_field`.
+- **Status:** fixed (2026-12-29). **Guard:** `server/api.security.test.ts` (null/string/boolean matrices end-to-end).
+
+#### OPS-001 — Audit gaps: demo reset and animal writes were untraceable
+- **Opened:** 2026-12-29 · **Severity:** low · **Area:** ops / transparency
+- **Description:** `POST /api/demo/reset` wipes every visitor's simulated data, and animal writes change public rankings — neither left a trace.
+- **Resolution:** both recorded in `security_events` (`demo-reset`, `animal-write`). The reset intentionally clears prior audit rows (fresh demo state); the surviving `demo-reset` row records who/when.
+- **Status:** fixed (2026-12-29). **Guard:** `server/api.security.test.ts`.
+
+#### OPS-002 — Hot-reloading watcher applied a draft migration to the dev database
+- **Opened:** 2026-12-29 · **Severity:** low · **Area:** ops / migrations discipline
+- **Description:** while authoring migration v3, `tsx watch` hot-reloaded mid-edit and applied the draft (missing the v2-added `score_event_id` column) to `data/pawlift.db`, breaking writes until recovery.
+- **Resolution:** dev database restored from the committed v2 state; the corrected v3 applied on boot (live upgrade verified). Rule adopted: **migrations are immutable once deployed** — append-only, never edited; see `docs/SECURITY_AUDIT.md §5`.
+- **Status:** fixed (2026-12-29) + documented operating rule.
+
 #### BUG-009 — Tall modal dialogs could clip on short viewports
 - **Opened:** 2026-12-29 · **Severity:** low · **Area:** responsive / a11y
 - **Description:** the modal panel had no max-height or vertical scroll; the new animal editor (8 fields) overflows a short landscape phone viewport, hiding the header and the submit button.
@@ -181,6 +217,7 @@
 | 2026-12-28 | `npm run typecheck` (strict) | Clean |
 | 2026-12-28 | `npm test` | 69 tests / 15 files passing (incl. new artifact-integrity and pruning tests) |
 | 2026-12-28 | `npm run build` (vite 8) | Clean production build |
+| 2026-12-29 | Backend security audit (`docs/SECURITY_AUDIT.md`) | 4 findings fixed with regression tests (BUG-010 device-scoped idempotency via schema v3, BUG-011 admin throttling, BUG-012 transactional/bounded rate limiter, BUG-013 strict numeric typing) + 2 ops fixes (audit trail, migration discipline) · traversal/stack-leak/parameterization verified clean · concurrency proof: 10 parallel shares → exactly 4 accepted, 0 overspend, 0×500 · `npm audit` 0 · **157 tests / 25 files passing** · typecheck 0 · build clean · live v2→v3 upgrade verified |
 | 2026-12-29 | Phase 2 completion audit | `npm audit` 0 · typecheck (client+server) 0 errors · **141 tests / 24 files passing** · production build + server bundle clean (prod smoke: migrations v1+v2 logged, CSP header, animal create 201) · live-stack smoke re-run post-rewrite covering every new endpoint, the sponsor-share verification pipeline (score-event ownership, duplicate-photo visible rejection, budget exhaustion), share-card upsert/conflict/retrieval and admin token paths · BUG-007/008/009 found & fixed, RISK-002 reduced |
 | 2026-12-28 | Phase 2.1 full audit re-run | `npm audit` 0 · typecheck (client+server) 0 errors · **108 tests / 20 files passing** · production build + server bundle clean · live stack smoke-tested end-to-end (bootstrap, transparent boost routing, idempotent replay, budget drawdown, settle sweep, featured campaign, SPA + CSP headers) · BUG-005 fixed, BUG-006 found & fixed, RISK-001/003 mitigations landed |
 

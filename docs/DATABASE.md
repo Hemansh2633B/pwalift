@@ -21,6 +21,10 @@ Full DDL (constraints, indexes, CHECKs): `server/migrations.ts` → `MIGRATIONS`
 
 **Migration runner** (`PawliftDb.runMigrations`): creates the `migrations` table, then for each pending `MIGRATIONS` entry (ordered by `version`) applies the SQL inside `BEGIN IMMEDIATE`, records `applied_at`, and finally writes `meta.schema_version`. Opening an existing database applies nothing (idempotent); a fresh database ends at the latest version. `resetDemoData` wipes simulated activity but never touches the `migrations` table or the seed records.
 
+### v3 additions (security audit)
+
+`fundraising_actions` rebuilt (data-preserving) so `idempotency_key` is unique **per device** via the partial index `idx_actions_device_idem (device_id, idempotency_key) WHERE idempotency_key IS NOT NULL` instead of a global `UNIQUE` — cross-device key collisions can no longer leak another device's entry or break a victim's retry. Original indexes recreated. Upgrade path tested against a real v2 file.
+
 ### v2 additions
 
 | Table | Purpose | Notable columns / constraints |
